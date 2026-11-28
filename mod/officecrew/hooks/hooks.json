@@ -1,0 +1,4 @@
+{
+  "description": "OfficeCrew mod 的 hooks 模块（套餐用量、提示符下方提醒和 /officecrew）",
+  "modules": ["./register.ts"]
+}

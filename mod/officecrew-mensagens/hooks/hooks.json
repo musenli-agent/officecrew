@@ -1,0 +1,4 @@
+{
+  "description": "OfficeCrew 消息插件的 hooks 模块（获取在办公室中输入的消息，并作为你本人的输入发送给会话）",
+  "modules": ["./register.ts"]
+}

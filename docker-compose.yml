@@ -1,0 +1,72 @@
+# OfficeCrew 本地 Docker。
+#
+# 用 `npm run docker:up` 启动：脚本会检测宿主机上的 Claude Code 账户，并生成
+# docker-compose.override.yml（不纳入版本控制），其中包含：
+#   - 以只读方式把 <账户>/projects 和 <账户>/sessions 挂载到 /claude/<账户>/...
+#     （绝不挂整个账户目录：那里有凭证和配置），以及把 ~/.officecrew/usage
+#     （statusline tap 采集的 5 小时/每周用量）挂载到 /usage；
+#   - Codex 只挂载 <目录>/sessions、<目录>/archived_sessions 和 <目录>/thread-writer-locks 到
+#     /codex/<账户>/...（绝不挂 auth.json、config.toml、history.jsonl、日志和 SQLite 数据库）；
+#   - OFFICECREW_CLAUDE_DIRS、OFFICECREW_CODEX_DIRS、OFFICECREW_ACCOUNTS 和 OFFICECREW_USAGE_DIR。
+# 在本目录执行的任何 `docker compose ...` 都会自动合并该 override。
+name: officecrew
+
+services:
+  officecrew:
+    build: .
+    image: officecrew:local
+    container_name: officecrew
+    restart: unless-stopped
+    # transcript 是敏感数据：默认只在宿主机的本地回环接口上发布端口
+    #（.env 里设 OFFICECREW_BIND=0.0.0.0 可开放到局域网；见 README）。
+    ports:
+      - "${OFFICECREW_BIND:-127.0.0.1}:${OFFICECREW_PORT:-4747}:4747"
+      # 手机访问端口（带登录）只有在运行 npm run remote:setup 之后才会发布：它由
+      # docker:up 生成的 docker-compose.override.yml 加入。
+    volumes:
+      - officecrew-data:/data
+    # 可以从 .env（或环境变量）传入容器的选项。
+    environment:
+      OFFICECREW_ALLOWED_HOSTS: ${OFFICECREW_ALLOWED_HOSTS:-}
+      OFFICECREW_DEMO: ${OFFICECREW_DEMO:-}
+      # 与上面发布的端口取相同值：终端（以及作用于会话的操作）只有在本地绑定下才会启用。
+      OFFICECREW_BIND: ${OFFICECREW_BIND:-127.0.0.1}
+      OFFICECREW_TERMINAL: ${OFFICECREW_TERMINAL:-}
+      # 0 关闭通过办公室发送消息（从页面和终端给代理发消息）。
+      OFFICECREW_MENSAGENS: ${OFFICECREW_MENSAGENS:-}
+      # 0 关闭新版本检查（每 6 小时查询一次 GitHub releases）。
+      OFFICECREW_UPDATE_CHECK: ${OFFICECREW_UPDATE_CHECK:-}
+      OFFICECREW_LANG: ${OFFICECREW_LANG:-}
+      # 0 关闭办公室里的 Codex 会话。
+      OFFICECREW_CODEX: ${OFFICECREW_CODEX:-}
+      # 1 启用“通过办公室新建代理”（在 Docker 中，由宿主机的辅助进程
+      # npm run codex:bridge 启动会话；交互式终端本身不在容器里运行）。
+      OFFICECREW_PTY: ${OFFICECREW_PTY:-}
+      # 带登录的远程访问（server/http/remote.ts）。
+      OFFICECREW_REMOTE_USER: ${OFFICECREW_REMOTE_USER:-}
+      OFFICECREW_REMOTE_PASSWORD_HASH: ${OFFICECREW_REMOTE_PASSWORD_HASH:-}
+      OFFICECREW_REMOTE_ALLOW: ${OFFICECREW_REMOTE_ALLOW:-}
+      OFFICECREW_REMOTE_INSECURE_HTTP: ${OFFICECREW_REMOTE_INSECURE_HTTP:-}
+      # OfficeCrew World（默认开启：server.officecrew.com；在创建账户之前不会发送任何数据）。OFFICECREW_WORLD=0 关闭全部功能。
+      OFFICECREW_WORLD: ${OFFICECREW_WORLD:-}
+      OFFICECREW_WORLD_URL: ${OFFICECREW_WORLD_URL:-}
+      OFFICECREW_WORLD_DEV: ${OFFICECREW_WORLD_DEV:-}
+    # 从容器内部看到的宿主机（测试本地 OfficeCrew World 服务端时用：OFFICECREW_WORLD_URL=
+    # http://host.docker.internal:<端口> 加上 OFFICECREW_WORLD_DEV=1）。在 Docker Desktop 里该名称已存在；
+    # 在 Linux 上，host-gateway 会把它指向宿主机。不使用 World 时无副作用。
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    # 加固：文件系统只读（/data 和 /tmp 除外），不加额外 capabilities。
+    read_only: true
+    # 内存中的 /tmp，带上限：不设 `size` 时 Docker 允许使用宿主机一半的内存。
+    tmpfs:
+      - /tmp:size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # 最小 init 进程：转发信号并回收孤儿进程。
+    init: true
+
+volumes:
+  officecrew-data:

@@ -1,0 +1,81 @@
+Habblaud — notice and third-party licenses
+==========================================
+
+This distribution is a modified copy of Habblaud (https://github.com/marmottajr/habblaud),
+released under the MIT License. It is NOT the official build and is not affiliated with,
+sponsored by, or endorsed by the upstream author. The upstream copyright notice is kept in
+LICENSE, as the MIT License requires.
+
+The name "Habblaud" and the upstream logo belong to the upstream project. The MIT License
+covers the source code only: it does not grant any trademark or branding rights. If this copy
+is redistributed commercially, ship it under its own name and identity.
+
+
+1. Upstream project (MIT)
+-------------------------
+Habblaud
+Copyright (c) 2026 Márcio Junior
+https://github.com/marmottajr/habblaud
+Full text: LICENSE
+
+Fork baseline: upstream v1.0.3 plus 2 commits, i.e. commit f8c098af85231ca6491cffb2e28b2777e967d9ca
+(2026-11-28). The MIT permission above covers that code. Later upstream versions may be released
+under different terms; they are not part of this baseline and this notice does not cover them.
+
+Simplified Chinese (zh-CN) interface started from the upstream contribution #194 by
+ZhangJiaLei123.
+
+
+2. Bundled third-party components
+---------------------------------
+@xterm/xterm (MIT)
+Copyright (c) 2017-2019, The xterm.js authors (https://github.com/xtermjs/xterm.js)
+Copyright (c) 2014-2016, SourceLair Private Company (https://www.sourcelair.com)
+Copyright (c) 2012-2013, Christopher Jeffrey (https://github.com/chjj/)
+Full text: licenses/MIT-xterm.txt
+
+@xterm/addon-fit (MIT)
+Full text: licenses/MIT-xterm-addon-fit.txt
+
+Pixelify Sans font (SIL Open Font License, Version 1.1)
+Copyright 2021 The Pixelify Sans Project Authors (https://github.com/eifetx/Pixelify-Sans)
+Full text: licenses/OFL-1.1-PixelifySans.txt
+The font is distributed with this software, not sold on its own. When redistributing, keep
+this license text together with the font files.
+
+
+3. What this software reads on the local machine
+------------------------------------------------
+Everything below is read from this computer, read-only, and is never uploaded anywhere by
+this software:
+
+  - Claude Code sessions       ~/.claude/projects/**
+  - Codex sessions             ~/.codex/**
+  - WorkBuddy sessions         ~/.workbuddy/projects/** and workbuddy.db
+  - TRAE CN sessions           ~/.trae-cn/memory/projects/** and workspaceStorage/**
+                               (workspaceStorage: ~/Library/Application Support on macOS,
+                               $XDG_CONFIG_HOME or ~/.config on Linux, %APPDATA% on Windows)
+  - Doubao Work (豆包工作)      <app config>/DoubaoWork/<profile>/.doubaowork/**
+                               <app config>/DoubaoWork/<profile>/IndexedDB/**
+                               (app config: ~/Library/Application Support on macOS,
+                               $XDG_CONFIG_HOME or ~/.config on Linux, %APPDATA% on Windows)
+
+The office shows prompts, replies, project paths and token usage taken from those files. The
+timelapse replay is written to the local data directory (default ~/.officecrew/timeline). Server
+routes listen on 127.0.0.1 by default; the extra port for phones stays off unless explicitly
+configured. This list must stay accurate: if a data source is added or removed, update it in
+the same change.
+
+Product names and logos of Claude Code, Codex, WorkBuddy, TRAE CN and Doubao Work belong to
+their respective owners and are used here only to say which local tool a session comes from.
+Reading another application's private storage may be restricted by that application's terms of
+use; this software does not bypass authentication, decryption or access control, but users and
+distributors are responsible for the terms that apply to them.
+
+
+4. Network
+----------
+No server is preconfigured. Release checks are off unless OFFICECREW_UPDATE_CHECK is enabled, and
+they use OFFICECREW_UPDATE_REPO (owner/name) when set, otherwise the repository field of
+package.json. The online world (OfficeCrew World) is disabled by default and only connects after
+OFFICECREW_WORLD=1 together with an explicit OFFICECREW_WORLD_URL.

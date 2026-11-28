@@ -1,0 +1,17 @@
+# 尽可能小的构建上下文：除编译所需内容外，其余全部排除。
+#（避免把 node_modules、dist、美术生成缓存和本地文件发送给 daemon。）
+*
+!package.json
+!package-lock.json
+!tsconfig.json
+!vite.config.ts
+!client/
+!shared/
+!server/
+!scripts/build-server.mjs
+!scripts/build-info.mjs
+
+# 即使在已包含的目录里也排除：不要本地垃圾文件。
+**/node_modules
+**/.DS_Store
+**/*.log

@@ -1,0 +1,30 @@
+# 依赖自动更新（Dependabot）。
+# 文档：https://docs.github.com/code-security/dependabot/dependabot-version-updates/configuration-options-for-the-dependabot.yml-file
+version: 2
+updates:
+  # npm 依赖（根目录的 package.json 和 package-lock.json）
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    ignore:
+      # 这些类型定义跟随 OfficeCrew 支持的最低 Node 版本（engines: >=22.12）。若用更新版本的类型，
+      # typecheck 就会放过该版本中并不存在的 API。请手动升级，并与 engines 和 CI 一起改动。
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
+
+  # Dockerfile 的基础镜像（node:24-alpine）
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    ignore:
+      # 镜像固定在 Node 的 LTS 版本上。切换主版本（例如 26 成为 LTS 后从 24 升到 26）需要手动进行。
+      - dependency-name: "node"
+        update-types: ["version-update:semver-major"]
+
+  # .github/workflows/ci.yml 中用到的 Actions（actions/checkout、actions/setup-node）
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"

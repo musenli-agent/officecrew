@@ -1,0 +1,18 @@
+{
+  "description": "通过办公室回答：把每个权限请求（以及 AskUserQuestion 的提问）发送给本地 OfficeCrew（端口见 OFFICECREW_PORT，默认 4747），最多等待 5 分钟（设置 OFFICECREW_PERMISSION_TIMEOUT 后最长 24 小时）；OfficeCrew 未运行或没有打开的页面时立即退出，以终端为准。",
+  "hooks": {
+    "PermissionRequest": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/permission-hook.mjs\"",
+            "timeout": 86430,
+            "statusMessage": "Aguardando resposta no OfficeCrew"
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ES2023"],
+    "types": ["node"]
+  },
+  // 用 TypeScript 写的 host 脚本（docker-up、statusline tap 安装器、权限 hook、mod 和
+  // Codex hooks、Codex 消息辅助程序、虚构 timelapse 生成器、版本发布）也一并
+  // 做类型检查。
+  "include": [".", "../shared", "../scripts/docker-up.ts", "../scripts/statusline-install.ts", "../scripts/hooks-install.ts", "../scripts/mod-install.ts", "../scripts/codex-install.ts", "../scripts/codex-bridge.ts", "../scripts/remote-setup.ts", "../scripts/remote-mdns.ts", "../scripts/demo-timeline.ts", "../scripts/release.ts"]
+}

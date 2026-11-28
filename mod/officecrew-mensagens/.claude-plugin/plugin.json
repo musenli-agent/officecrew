@@ -1,0 +1,11 @@
+{
+  "name": "officecrew-mensagens",
+  "displayName": "OfficeCrew：通过办公室发消息",
+  "version": "1.0.0",
+  "description": "把你在 OfficeCrew 中输入的消息（代理面板或终端）送达 Claude Code 会话，就像你亲自在终端里输入的一样。",
+  "author": { "name": "Márcio Junior", "url": "https://github.com/marmottajr" },
+  "homepage": "https://gitee.com/anonymous-zero/officecrew#readme",
+  "repository": "https://gitee.com/anonymous-zero/officecrew",
+  "license": "MIT",
+  "keywords": ["officecrew", "escritorio", "mensagens", "prompt"]
+}

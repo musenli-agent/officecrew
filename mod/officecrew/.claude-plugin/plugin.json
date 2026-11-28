@@ -1,0 +1,11 @@
+{
+  "name": "officecrew",
+  "displayName": "OfficeCrew",
+  "version": "1.0.0",
+  "description": "把会话接入 OfficeCrew：为办公室记录套餐用量（5 小时与每周），在其他会话需要你时于提示符下方提醒，并添加 /officecrew 命令。",
+  "author": { "name": "Márcio Junior", "url": "https://github.com/marmottajr" },
+  "homepage": "https://gitee.com/anonymous-zero/officecrew#readme",
+  "repository": "https://gitee.com/anonymous-zero/officecrew",
+  "license": "MIT",
+  "keywords": ["officecrew", "escritorio", "uso", "rate-limits", "status"]
+}

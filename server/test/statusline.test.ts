@@ -1,0 +1,358 @@
+// statusline tap（scripts/statusline-tap.mjs，作为真实进程测试）和安装器
+// （scripts/statusline-install.ts）。全部使用临时文件夹中的假 HOME 和配置目录。
+import { spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import {
+  decodeOriginal,
+  detectNodeCommand,
+  encodeOriginal,
+  planInstall,
+  planUninstall,
+  run,
+  TAP_SCRIPT,
+  tildify,
+  unwrapCommand,
+  wrapCommand,
+  writeSettings,
+  type RunOptions,
+} from '../../scripts/statusline-install';
+import { HAS_POSIX_MODES, posixShell, tempDir } from './fixtures';
+
+const TAP = resolve(__dirname, '../../scripts/statusline-tap.mjs');
+const { originalShell } = (await import(pathToFileURL(TAP).href)) as { originalShell: (env?: NodeJS.ProcessEnv) => string | true };
+const SH = posixShell();
+const NOW_S = Math.floor(Date.now() / 1000);
+
+function statusJson(over: Record<string, unknown> = {}): string {
+  return JSON.stringify({
+    hook_event_name: 'Status',
+    session_id: 'sess-1',
+    transcript_path: '/fake/home/.claude-conta2/projects/-x-proj/sess-1.jsonl',
+    cwd: '/x/proj',
+    model: { id: 'claude-teste', display_name: 'Teste' },
+    workspace: { current_dir: '/x/proj', project_dir: '/x/proj' },
+    cost: { total_cost_usd: 1.23 },
+    rate_limits: {
+      five_hour: { used_percentage: 42.5, resets_at: NOW_S + 3_600 },
+      seven_day: { used_percentage: 15, resets_at: NOW_S + 86_400 },
+    },
+    ...over,
+  });
+}
+
+// 每次调用都会启动真实进程（在 Windows 上还有原命令的 Git Bash）：整套测试
+// 跑下来会超过默认的 5 秒。
+describe('statusline-tap.mjs', { timeout: 20_000 }, () => {
+  let tmp: ReturnType<typeof tempDir>;
+  let env: NodeJS.ProcessEnv;
+  let usageDir: string;
+
+  beforeEach(() => {
+    tmp = tempDir();
+    usageDir = join(tmp.dir, 'usage');
+    // 假 HOME 和显式使用文件夹：测试绝不碰 ~/.officecrew 或 ~/.claude*。
+    // CLAUDE_CODE_GIT_BASH_PATH：原命令在 Windows 上也使用与 SH 相同的 Git Bash。
+    env = { PATH: process.env.PATH, HOME: join(tmp.dir, 'home'), OFFICECREW_USAGE_DIR: usageDir, CLAUDE_CODE_GIT_BASH_PATH: process.env.CLAUDE_CODE_GIT_BASH_PATH };
+  });
+  afterEach(() => tmp.cleanup());
+
+  const tap = (args: string[], input: string, extraEnv: NodeJS.ProcessEnv = {}) =>
+    spawnSync(process.execPath, [TAP, ...args], { input, env: { ...env, ...extraEnv }, encoding: 'utf8', timeout: 10_000 });
+
+  it.skipIf(!SH)('repassa o stdin ao comando original e grava SÓ os limites, de forma atômica e com modo 600', () => {
+    const input = statusJson();
+    const r = tap(['--', 'cat'], input);
+    expect(r.status).toBe(0);
+    expect(r.stdout).toBe(input);
+    const files = readdirSync(usageDir);
+    expect(files).toEqual(['.claude-conta2.json']);
+    const file = join(usageDir, files[0]);
+    if (HAS_POSIX_MODES) expect(statSync(file).mode & 0o777).toBe(0o600);
+    const rec = JSON.parse(readFileSync(file, 'utf8'));
+    expect(Object.keys(rec).sort()).toEqual(['accountId', 'configDir', 'fetchedAt', 'five_hour', 'seven_day']);
+    expect(rec).toMatchObject({
+      accountId: '.claude-conta2',
+      configDir: resolve('/fake/home/.claude-conta2'),
+      five_hour: { utilization: 42.5, resets_at: NOW_S + 3_600 },
+      seven_day: { utilization: 15, resets_at: NOW_S + 86_400 },
+    });
+    expect(Math.abs(rec.fetchedAt - Date.now())).toBeLessThan(30_000);
+    // stdin 其余内容（花费、会话、cwd……）一概不写。
+    const raw = readFileSync(file, 'utf8');
+    for (const leak of ['sess-1', 'total_cost_usd', '/x/proj', 'claude-teste']) expect(raw).not.toContain(leak);
+  });
+
+  it.skipIf(!SH)('sai com o código do comando original; comandos com pipe e aspas continuam valendo', () => {
+    expect(tap(['--', 'exit', '7'], statusJson()).status).toBe(7);
+    // 安装器把复杂命令放在单引号中；Claude Code 的 shell 会去掉它们，tap
+    // 把整个命令作为单个参数收到。
+    const complex = `printf '%s|' "a b" | tr a-z A-Z`;
+    const viaShell = spawnSync(SH!, ['-c', `"${process.execPath}" "${TAP}" -- ${encodeOriginal(complex)}`], {
+      input: statusJson(),
+      env,
+      encoding: 'utf8',
+    });
+    expect(viaShell.status).toBe(0);
+    expect(viaShell.stdout).toBe('A B|');
+  });
+
+  it('sem comando original: não imprime nada, mas captura', () => {
+    const r = tap([], statusJson());
+    expect(r.status).toBe(0);
+    expect(r.stdout).toBe('');
+    expect(existsSync(join(usageDir, '.claude-conta2.json'))).toBe(true);
+  });
+
+  it.skipIf(!SH)('sem rate_limits, JSON inválido ou pasta de uso impossível: nunca atrapalha o statusline', () => {
+    const noLimits = statusJson({ rate_limits: undefined });
+    expect(tap(['--', 'cat'], noLimits).stdout).toBe(noLimits);
+    expect(tap(['--', 'cat'], 'isto não é json').stdout).toBe('isto não é json');
+    expect(existsSync(usageDir)).toBe(false);
+    // OFFICECREW_USAGE_DIR 指向一个文件：写入会静默失败。
+    writeFileSync(join(tmp.dir, 'arquivo'), 'x');
+    const r = tap(['--', 'echo', 'ok'], statusJson(), { OFFICECREW_USAGE_DIR: join(tmp.dir, 'arquivo') });
+    expect(r.status).toBe(0);
+    expect(r.stdout).toBe('ok\n');
+    expect(r.stderr).toBe('');
+  });
+
+  it('sem transcript_path: CLAUDE_CONFIG_DIR (primeiro da lista) e depois ~/.claude', () => {
+    tap([], statusJson({ transcript_path: undefined }), { CLAUDE_CONFIG_DIR: '/outra/.claude-trabalho,/x' });
+    expect(JSON.parse(readFileSync(join(usageDir, '.claude-trabalho.json'), 'utf8')).configDir).toBe(resolve('/outra/.claude-trabalho'));
+    tap([], statusJson({ transcript_path: undefined }));
+    expect(JSON.parse(readFileSync(join(usageDir, '.claude.json'), 'utf8')).configDir).toBe(join(env.HOME!, '.claude'));
+  });
+
+  it('não regrava valores idênticos em menos de 10 s', () => {
+    tap([], statusJson());
+    const file = join(usageDir, '.claude-conta2.json');
+    const first = JSON.parse(readFileSync(file, 'utf8')).fetchedAt;
+    tap([], statusJson());
+    expect(JSON.parse(readFileSync(file, 'utf8')).fetchedAt).toBe(first);
+    tap([], statusJson({ rate_limits: { five_hour: { used_percentage: 43, resets_at: NOW_S + 3_600 } } }));
+    const changed = JSON.parse(readFileSync(file, 'utf8'));
+    expect(changed.five_hour.utilization).toBe(43);
+    expect(changed.seven_day).toBeUndefined();
+  });
+
+  it.skipIf(process.platform === 'win32')('originalShell fora do Windows: o shell padrão do Node (/bin/sh)', () => {
+    expect(originalShell({ PATH: process.env.PATH })).toBe(true);
+  });
+
+  it.runIf(process.platform === 'win32')('originalShell no Windows: CLAUDE_CODE_GIT_BASH_PATH ou o Git Bash ao lado do git.exe do PATH', () => {
+    const git = join(tmp.dir, 'Git');
+    for (const f of ['cmd/git.exe', 'mingw64/bin/git.exe', 'bin/bash.exe', 'outro/bash.exe']) {
+      mkdirSync(dirname(join(git, f)), { recursive: true });
+      writeFileSync(join(git, f), '');
+    }
+    const bash = join(git, 'bin', 'bash.exe');
+    expect(originalShell({ PATH: join(git, 'cmd') })).toBe(bash);
+    expect(originalShell({ PATH: join(git, 'mingw64', 'bin') })).toBe(bash);
+    expect(originalShell({ PATH: join(git, 'cmd'), CLAUDE_CODE_GIT_BASH_PATH: join(git, 'outro', 'bash.exe') })).toBe(join(git, 'outro', 'bash.exe'));
+    expect(originalShell({ PATH: join(git, 'cmd'), CLAUDE_CODE_GIT_BASH_PATH: join(git, 'nao-existe.exe') })).toBe(bash);
+    expect(originalShell({ PATH: tmp.dir })).toBe(true);
+    expect(originalShell({})).toBe(true);
+    // PATH 中的相对条目不算数：那会相对于当前文件夹解析。
+    const code = `const m = await import(${JSON.stringify(pathToFileURL(TAP).href)}); console.log(m.originalShell({ PATH: 'Git/cmd' }));`;
+    expect(spawnSync(process.execPath, ['--input-type=module', '-e', code], { cwd: tmp.dir, encoding: 'utf8' }).stdout.trim()).toBe('true');
+  });
+});
+
+describe('statusline-install.ts (funções puras)', () => {
+  it('tildify: ~/ para o que está no HOME (no Windows, também com \\), o resto como está', () => {
+    const home = resolve('/u/fulano');
+    expect(tildify(home, home)).toBe('~');
+    expect(tildify(join(home, '.claude', 'settings.json'), home)).toBe('~/.claude/settings.json');
+    expect(tildify(`${home}-outro`, home)).toBe(`${home}-outro`);
+    expect(tildify(resolve('/x/y'), home)).toBe(resolve('/x/y'));
+  });
+
+  const tapPath = '/repo/officecrew/scripts/statusline-tap.mjs';
+
+  it('envolve e desembrulha preservando o comando original', () => {
+    expect(wrapCommand('node', tapPath, 'npx -y ccstatusline')).toBe('node "/repo/officecrew/scripts/statusline-tap.mjs" -- npx -y ccstatusline');
+    expect(wrapCommand('node', tapPath)).toBe('node "/repo/officecrew/scripts/statusline-tap.mjs"');
+    for (const original of ['npx -y ccstatusline', `bash -c 'echo "oi" | head -1'`, '~/.claude/statusline.sh 2>/dev/null', `echo 'it'"'"'s'`]) {
+      const wrapped = wrapCommand('/opt/homebrew/bin/node', tapPath, original);
+      expect(unwrapCommand(wrapped)).toEqual({ tapPath, original });
+    }
+    expect(unwrapCommand(wrapCommand('node', '/caminho com $ e "/statusline-tap.mjs', 'x'))).toEqual({ tapPath: '/caminho com $ e "/statusline-tap.mjs', original: 'x' });
+    expect(unwrapCommand('npx -y ccstatusline')).toBeUndefined();
+    expect(decodeOriginal(encodeOriginal('a | b'))).toBe('a | b');
+  });
+
+  it('planos de instalação e remoção', () => {
+    const settings = { model: 'opus', statusLine: { type: 'command', command: 'npx -y ccstatusline', padding: 0 }, permissions: { allow: ['Bash(ls:*)'] } };
+    const inst = planInstall(settings, 'node', tapPath);
+    expect(inst.action).toBe('install');
+    if (inst.action !== 'install') return;
+    expect(inst.settings).toEqual({ ...settings, statusLine: { type: 'command', command: wrapCommand('node', tapPath, 'npx -y ccstatusline'), padding: 0 } });
+    expect(Object.keys(inst.settings)).toEqual(['model', 'statusLine', 'permissions']);
+    expect(planInstall(inst.settings, 'node', tapPath).action).toBe('none');
+    // 仓库换了位置：更新路径而不丢失原命令。
+    const moved = planInstall(inst.settings, 'node', '/novo/scripts/statusline-tap.mjs');
+    expect(moved.action === 'install' && unwrapCommand(String((moved.settings.statusLine as { command: string }).command))).toEqual({ tapPath: '/novo/scripts/statusline-tap.mjs', original: 'npx -y ccstatusline' });
+    const un = planUninstall(inst.settings);
+    expect(un.action === 'uninstall' && un.settings).toEqual(settings);
+    expect(planUninstall(settings).action).toBe('none');
+    // 没有 statusLine：只创建一个带 tap 的；移除时会删掉该字段。
+    const created = planInstall({ model: 'x' }, 'node', tapPath);
+    expect(created.action === 'install' && created.settings).toEqual({ model: 'x', statusLine: { type: 'command', command: wrapCommand('node', tapPath) } });
+    expect(created.action === 'install' && planUninstall(created.settings)).toMatchObject({ action: 'uninstall', settings: { model: 'x' } });
+    expect(planInstall({ statusLine: 'texto' }, 'node', tapPath).action).toBe('skip');
+    expect(planInstall({ statusLine: { type: 'outro' } }, 'node', tapPath).action).toBe('skip');
+  });
+
+  // macOS 和 Linux 上的固定位置；在 Windows 上二进制是 node.exe，命令始终是 "node"。
+  it.skipIf(process.platform === 'win32')('node estável no PATH vira caminho absoluto; nvm/fnm viram só "node"', () => {
+    const home = '/Users/fulano';
+    const has = (set: string[]) => (p: string) => set.includes(p);
+    expect(detectNodeCommand({ PATH: '/opt/homebrew/bin:/usr/bin' }, home, has(['/opt/homebrew/bin/node', '/usr/bin/node']))).toBe('/opt/homebrew/bin/node');
+    expect(detectNodeCommand({ PATH: `${home}/.nvm/versions/node/v24.1.0/bin:/opt/homebrew/bin` }, home, has([`${home}/.nvm/versions/node/v24.1.0/bin/node`, '/opt/homebrew/bin/node']))).toBe('node');
+    expect(detectNodeCommand({ PATH: '' }, home, () => false)).toBe('node');
+  });
+});
+
+describe('statusline-install.ts (arquivos, HOME falso)', () => {
+  let tmp: ReturnType<typeof tempDir>;
+  let home: string;
+  let out: string[];
+  const original = { model: 'opus', statusLine: { type: 'command', command: 'npx -y ccstatusline', padding: 0 }, env: { FOO: '1' } };
+
+  beforeEach(() => {
+    tmp = tempDir();
+    home = join(tmp.dir, 'home');
+    out = [];
+    mkdirSync(join(home, '.claude', 'projects'), { recursive: true });
+    mkdirSync(join(home, '.claude-conta2', 'sessions'), { recursive: true });
+    writeFileSync(join(home, '.claude', 'settings.json'), `${JSON.stringify(original, null, 2)}\n`, { mode: 0o644 });
+  });
+  afterEach(() => tmp.cleanup());
+
+  const exec = (command: RunOptions['command'], extra: Partial<RunOptions> = {}) =>
+    run(
+      { command, dryRun: false, nodeCmd: process.execPath, ...extra },
+      { env: { HOME: home, OFFICECREW_USAGE_DIR: join(tmp.dir, 'usage') }, home, now: new Date(2026, 9, 6, 14, 5, 9), tapPath: TAP_SCRIPT, out: (l) => out.push(l) },
+    );
+  const read = (acc: string) => JSON.parse(readFileSync(join(home, acc, 'settings.json'), 'utf8'));
+
+  it('install: backup, só o statusLine muda, permissão preservada; de novo = nada a fazer', () => {
+    expect(exec('install')).toBe(0);
+    const c = read('.claude');
+    expect(c.model).toBe('opus');
+    expect(c.env).toEqual({ FOO: '1' });
+    expect(c.statusLine).toEqual({ type: 'command', command: wrapCommand(process.execPath, TAP_SCRIPT, 'npx -y ccstatusline'), padding: 0 });
+    if (HAS_POSIX_MODES) expect(statSync(join(home, '.claude', 'settings.json')).mode & 0o777).toBe(0o644);
+    const backup = join(home, '.claude', 'settings.json.officecrew-backup-20261006-140509');
+    expect(JSON.parse(readFileSync(backup, 'utf8'))).toEqual(original);
+    // 没有 settings.json 的账号：只创建一个带 tap statusline 的（没有备份，因为原本什么都没有）。
+    expect(read('.claude-conta2')).toEqual({ statusLine: { type: 'command', command: wrapCommand(process.execPath, TAP_SCRIPT) } });
+    expect(readdirSync(join(home, '.claude-conta2'))).not.toContain(expect.stringContaining('backup'));
+
+    out = [];
+    expect(exec('install')).toBe(0);
+    expect(out.join('\n')).toContain('já instalado');
+    expect(readdirSync(join(home, '.claude')).filter((f) => f.includes('backup'))).toHaveLength(1);
+  });
+
+  it.skipIf(!SH)('o comando instalado funciona de verdade: repassa a saída e captura o uso', () => {
+    exec('install');
+    const cmd: string = read('.claude').statusLine.command.replace('npx -y ccstatusline', 'cat');
+    const usageDir = join(tmp.dir, 'usage');
+    const input = statusJson({ transcript_path: join(home, '.claude', 'projects', '-p', 's.jsonl') });
+    const r = spawnSync(SH!, ['-c', cmd], { input, encoding: 'utf8', env: { PATH: process.env.PATH, HOME: home, OFFICECREW_USAGE_DIR: usageDir } });
+    expect(r.stdout).toBe(input);
+    expect(JSON.parse(readFileSync(join(usageDir, '.claude.json'), 'utf8')).five_hour.utilization).toBe(42.5);
+  });
+
+  it('status e uninstall devolvem tudo como era', () => {
+    exec('install');
+    out = [];
+    exec('status');
+    expect(out.join('\n')).toMatch(/\.claude \(.*\): instalado \(na frente de: npx -y ccstatusline\); nenhum uso capturado ainda/);
+    expect(exec('uninstall')).toBe(0);
+    expect(read('.claude')).toEqual(original);
+    expect(read('.claude-conta2')).toEqual({});
+    out = [];
+    exec('uninstall');
+    expect(out.join('\n')).toContain('não estava instalado');
+  });
+
+  it('nome antigo: o install leva ~/.habblaud para ~/.officecrew (mesmo com OFFICECREW_USAGE_DIR em outro lugar); status e uninstall não', () => {
+    mkdirSync(join(home, '.habblaud', 'usage'), { recursive: true });
+    writeFileSync(join(home, '.habblaud', 'usage', '.claude.json'), '{"fetchedAt":1}');
+    exec('status');
+    exec('uninstall');
+    exec('install', { dryRun: true });
+    expect(existsSync(join(home, '.habblaud', 'usage', '.claude.json'))).toBe(true);
+    expect(out.filter((l) => l.includes('nome antigo'))).toEqual(['~ ~/.habblaud (nome antigo) vai para ~/.officecrew (simulação: nada movido)']);
+    out = [];
+    expect(exec('install')).toBe(0);
+    expect(out[0]).toBe('✓ ~/.habblaud (nome antigo) agora é ~/.officecrew.');
+    expect(existsSync(join(home, '.habblaud'))).toBe(false);
+    expect(readFileSync(join(home, '.officecrew', 'usage', '.claude.json'), 'utf8')).toBe('{"fetchedAt":1}');
+    expect(read('.claude').statusLine.command).toBe(wrapCommand(process.execPath, TAP_SCRIPT, 'npx -y ccstatusline'));
+    // 已经迁移过：没什么可说的。
+    out = [];
+    exec('install');
+    expect(out.join('\n')).not.toContain('nome antigo');
+  });
+
+  // 在 Windows 上 chmod 不会去掉文件夹的写权限：rename 会成功。
+  it.skipIf(!HAS_POSIX_MODES)('nome antigo: se não der para mover, avisa e instala assim mesmo', () => {
+    mkdirSync(join(home, '.habblaud', 'usage'), { recursive: true });
+    // HOME 只读：~/.habblaud 的 rename 失败（里面的账号目录仍然可写）。
+    chmodSync(home, 0o555);
+    try {
+      expect(exec('install')).toBe(0);
+    } finally {
+      chmodSync(home, 0o755);
+    }
+    expect(out[0]).toMatch(/^! não consegui levar ~\/\.habblaud para ~\/\.officecrew \(.+\); mova a pasta à mão\.$/);
+    expect(existsSync(join(home, '.habblaud', 'usage'))).toBe(true);
+    expect(read('.claude').statusLine.command).toContain('statusline-tap.mjs');
+  });
+
+  it('--dry-run não grava; JSON inválido nunca é sobrescrito', () => {
+    const before = readFileSync(join(home, '.claude', 'settings.json'), 'utf8');
+    exec('install', { dryRun: true });
+    expect(readFileSync(join(home, '.claude', 'settings.json'), 'utf8')).toBe(before);
+    expect(existsSync(join(home, '.claude-conta2', 'settings.json'))).toBe(false);
+    writeFileSync(join(home, '.claude-conta2', 'settings.json'), '{ quebrado');
+    expect(exec('install')).toBe(1);
+    expect(readFileSync(join(home, '.claude-conta2', 'settings.json'), 'utf8')).toBe('{ quebrado');
+    expect(out.join('\n')).toContain('JSON inválido');
+  });
+
+  it('writeSettings: sem corrida, grava e o backup é o conteúdo que o rename substituiu', () => {
+    const file = join(home, '.claude', 'settings.json');
+    const raw = readFileSync(file, 'utf8');
+    const next = { ...original, statusLine: { type: 'command', command: 'tap' } };
+    const backup = writeSettings(file, next, raw, new Date(2026, 9, 6, 14, 5, 9));
+    expect(backup).toBe(`${file}.officecrew-backup-20261006-140509`);
+    expect(readFileSync(backup!, 'utf8')).toBe(raw);
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual(next);
+    if (HAS_POSIX_MODES) expect(statSync(file).mode & 0o777).toBe(0o644);
+  });
+
+  it('writeSettings: edição concorrente entre a leitura e a gravação aborta e o arquivo fica intacto', () => {
+    const file = join(home, '.claude', 'settings.json');
+    const raw = readFileSync(file, 'utf8');
+    const concurrent = `${JSON.stringify({ ...original, enabledPlugins: { outro: true } }, null, 2)}\n`;
+    expect(concurrent).not.toBe(raw);
+    writeFileSync(file, concurrent);
+    let message = '';
+    try {
+      writeSettings(file, { ...original, statusLine: { type: 'command', command: 'tap' } }, raw, new Date(2026, 9, 6, 14, 5, 9));
+    } catch (err) {
+      message = (err as Error).message;
+    }
+    // 中途被写入的 key 会留在文件里：安装中止，不留下备份也不留下临时文件。
+    expect(readFileSync(file, 'utf8')).toBe(concurrent);
+    expect(message).toMatch(/rode o comando de novo/);
+    expect(readdirSync(join(home, '.claude')).filter((f) => f.includes('officecrew-backup') || f.includes('officecrew-tmp'))).toEqual([]);
+  });
+});
