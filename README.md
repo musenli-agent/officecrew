@@ -210,6 +210,8 @@ npm run build       # 构建 dist/
 
 ## 许可与来源
 
-MIT。本仓库是基于 [Habblaud](https://github.com/marmottajr/habblaud)（MIT）的独立分支，现以自己的名字分发：
-上游版权声明保留在 [`LICENSE`](LICENSE)，归属与第三方许可见 [`NOTICE`](NOTICE)，`CHANGELOG.md` 里的上游历史段落
-保持原样。Habblaud 名称与 logo 属于上游项目，与本分支无关。简体中文界面起步于上游贡献 #194。
+本项目采用 **Apache-2.0** 协议（本分支的修改与新增部分）。本仓库是基于
+[Habblaud](https://github.com/marmottajr/habblaud) 的独立分支，现以自己的名字分发：
+上游代码仍按 **MIT** 协议授权，其版权声明与 MIT 全文原样保留在 [`LICENSE`](LICENSE) 的附录中；
+归属与第三方许可见 [`NOTICE`](NOTICE)，`CHANGELOG.md` 里的上游历史段落保持原样。
+Habblaud 名称与 logo 属于上游项目，与本分支无关。简体中文界面起步于上游贡献 #194。

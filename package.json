@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "description": "动画虚拟办公室，实时展示你的 Claude Code 代理正在做什么。",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "repository": {
     "type": "git",
     "url": "git+https://gitee.com/anonymous-zero/officecrew.git"

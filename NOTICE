@@ -1,14 +1,19 @@
-Habblaud — notice and third-party licenses
-==========================================
+OfficeCrew — notice and third-party licenses
+============================================
 
-This distribution is a modified copy of Habblaud (https://github.com/marmottajr/habblaud),
-released under the MIT License. It is NOT the official build and is not affiliated with,
-sponsored by, or endorsed by the upstream author. The upstream copyright notice is kept in
-LICENSE, as the MIT License requires.
+This distribution is a modified copy of Habblaud (https://github.com/marmottajr/habblaud).
+It is NOT the official build and is not affiliated with, sponsored by, or endorsed by the
+upstream author.
 
-The name "Habblaud" and the upstream logo belong to the upstream project. The MIT License
-covers the source code only: it does not grant any trademark or branding rights. If this copy
-is redistributed commercially, ship it under its own name and identity.
+Licensing: the modifications and additions in this distribution are licensed under the
+Apache License, Version 2.0 (see LICENSE). The upstream Habblaud code remains under the
+MIT License, whose full text is retained in the LICENSE appendix and reproduced below in
+section 1, as that license requires. The Apache grant does not revoke or replace the
+upstream MIT grant.
+
+The name "Habblaud" and the upstream logo belong to the upstream project. Neither license
+grants trademark or branding rights. If this copy is redistributed commercially, ship it
+under its own name and identity.
 
 
 1. Upstream project (MIT)
