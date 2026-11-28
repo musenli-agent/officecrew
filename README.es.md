@@ -137,7 +137,7 @@ solo.
 ### 1. Descarga el proyecto
 
 ```bash
-git clone https://gitee.com/anonymous-zero/officecrew.git
+git clone https://github.com/musenli-agent/officecrew.git
 cd officecrew
 npm install
 ```
@@ -310,7 +310,7 @@ la vista en la red). En modo Node: `OFFICECREW_REMOTE_PORT` y `OFFICECREW_REMOTE
 ### Actualizar
 
 La versión en uso aparece en la barra superior, junto a "Conectado", y en **Configuración › Acerca de**. Cada 6 horas,
-OfficeCrew revisa en GitHub si salió una versión nueva (las [releases](https://gitee.com/anonymous-zero/officecrew/releases)
+OfficeCrew revisa en GitHub si salió una versión nueva (las [releases](https://github.com/musenli-agent/officecrew/releases)
 de este repositorio). Cuando sale, aparece el sello verde **Nueva versión** en lugar del número, con un aviso y un
 punto en el botón de configuración. En **Acerca de** están el enlace a lo que cambió y el botón **Comprobar ahora**
 (las notas de cada versión también están en el [`CHANGELOG.md`](CHANGELOG.md)). Para actualizar:
@@ -349,8 +349,8 @@ npm run docker:up        # tira o container officecrew e copia os dados do volum
 - **Navegador:** las preferencias y las monedas pasan a las claves nuevas la primera vez que se abre la página.
 - **Variables:** las `HABBLAUD_*` ya no funcionan; renómbralas a `OFFICECREW_*` en el `.env` (p. ej., `OFFICECREW_BIND`). El
   servidor y `docker:up` avisan cuando encuentran una antigua.
-- **Repositorio:** ahora es `gitee.com/anonymous-zero/officecrew` (GitHub redirige la dirección antigua). Para ajustar el
-  clon: `git remote set-url origin https://gitee.com/anonymous-zero/officecrew.git`. La carpeta local puede seguir con el
+- **Repositorio:** ahora es `github.com/musenli-agent/officecrew` (GitHub redirige la dirección antigua). Para ajustar el
+  clon: `git remote set-url origin https://github.com/musenli-agent/officecrew.git`. La carpeta local puede seguir con el
   nombre antiguo.
 - Las copias de seguridad del `settings.json` hechas antes del cambio conservan el nombre
   `settings.json.officecrew-backup-<data>`.

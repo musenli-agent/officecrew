@@ -133,7 +133,7 @@ ela, e o endereço antigo apaga e é desmontado. Assim o prédio não fica com b
 ### 1. Baixe o projeto
 
 ```bash
-git clone https://gitee.com/anonymous-zero/officecrew.git
+git clone https://github.com/musenli-agent/officecrew.git
 cd officecrew
 npm install
 ```
@@ -299,7 +299,7 @@ rede). No modo Node: `OFFICECREW_REMOTE_PORT` e `OFFICECREW_REMOTE_HOST` (padrã
 ### Atualizar
 
 A versão em uso aparece na barra superior, ao lado de "Conectado", e em **Configurações › Sobre**. A cada 6 horas o
-OfficeCrew confere no GitHub se saiu uma versão nova (as [releases](https://gitee.com/anonymous-zero/officecrew/releases)
+OfficeCrew confere no GitHub se saiu uma versão nova (as [releases](https://github.com/musenli-agent/officecrew/releases)
 deste repositório). Quando sai, aparece o selo verde **Nova versão** no lugar do número, com um aviso e um ponto no
 botão de configurações. Em **Sobre** ficam o link do que mudou e o botão **Verificar agora** (as notas de cada
 versão também estão no [`CHANGELOG.md`](CHANGELOG.md)). Para atualizar:
@@ -336,8 +336,8 @@ npm run docker:up        # tira o container officecrew e copia os dados do volum
 - **Navegador:** preferências e moedinhas passam para as chaves novas na primeira vez que a página abre.
 - **Variáveis:** as `HABBLAUD_*` não valem mais; renomeie para `OFFICECREW_*` no `.env` (ex.: `OFFICECREW_BIND`). O
   servidor e o `docker:up` avisam quando acham uma antiga.
-- **Repositório:** agora é `gitee.com/anonymous-zero/officecrew` (o GitHub redireciona o endereço antigo). Para acertar o
-  clone: `git remote set-url origin https://gitee.com/anonymous-zero/officecrew.git`. A pasta local pode continuar com o
+- **Repositório:** agora é `github.com/musenli-agent/officecrew` (o GitHub redireciona o endereço antigo). Para acertar o
+  clone: `git remote set-url origin https://github.com/musenli-agent/officecrew.git`. A pasta local pode continuar com o
   nome antigo.
 - Backups do `settings.json` feitos antes da troca continuam com o nome `settings.json.officecrew-backup-<data>`.
 

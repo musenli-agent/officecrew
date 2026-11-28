@@ -53,10 +53,12 @@
 ### 1. 拿到代码
 
 ```bash
-git clone https://gitee.com/anonymous-zero/officecrew.git
+git clone https://github.com/musenli-agent/officecrew.git
 cd officecrew
 npm install
 ```
+
+镜像地址（内容同步）：`https://gitee.com/anonymous-zero/officecrew.git`，网络不通 GitHub 时可用它克隆。
 
 `npm install` 只装构建工具（Vite、TypeScript、tsx…）。服务端**零运行时依赖**，只用 Node 自带模块。
 

@@ -139,7 +139,7 @@ l'immeuble ne garde pas de trous et rétrécit tout seul.
 ### 1. Téléchargez le projet
 
 ```bash
-git clone https://gitee.com/anonymous-zero/officecrew.git
+git clone https://github.com/musenli-agent/officecrew.git
 cd officecrew
 npm install
 ```
@@ -315,7 +315,7 @@ cookie en clair sur le réseau). En mode Node : `OFFICECREW_REMOTE_PORT` et `OFF
 ### Mettre à jour
 
 La version utilisée apparaît dans la barre du haut, à côté de « Connecté », et dans **Réglages › À propos**. Toutes les
-6 heures, OfficeCrew vérifie sur GitHub si une nouvelle version est sortie (les [releases](https://gitee.com/anonymous-zero/officecrew/releases)
+6 heures, OfficeCrew vérifie sur GitHub si une nouvelle version est sortie (les [releases](https://github.com/musenli-agent/officecrew/releases)
 de ce dépôt). Si c'est le cas, le badge vert **Nouvelle version** remplace le numéro, avec une alerte et un point sur
 le bouton des réglages. Dans **À propos**, vous trouverez le lien vers ce qui a changé et le bouton **Vérifier
 maintenant** (les notes de chaque version sont aussi dans [`CHANGELOG.md`](CHANGELOG.md)). Pour mettre à jour :
@@ -353,8 +353,8 @@ npm run docker:up        # tira o container officecrew e copia os dados do volum
 - **Navigateur :** les préférences et les pièces passent aux nouvelles clés la première fois que la page s'ouvre.
 - **Variables :** les `HABBLAUD_*` ne sont plus prises en compte ; renommez-les en `OFFICECREW_*` dans le `.env` (ex. : `OFFICECREW_BIND`). Le
   serveur et `docker:up` vous préviennent quand ils en trouvent une ancienne.
-- **Dépôt :** c'est désormais `gitee.com/anonymous-zero/officecrew` (GitHub redirige l'ancienne adresse). Pour mettre à jour le
-  clone : `git remote set-url origin https://gitee.com/anonymous-zero/officecrew.git`. Le dossier local peut garder son
+- **Dépôt :** c'est désormais `github.com/musenli-agent/officecrew` (GitHub redirige l'ancienne adresse). Pour mettre à jour le
+  clone : `git remote set-url origin https://github.com/musenli-agent/officecrew.git`. Le dossier local peut garder son
   ancien nom.
 - Les sauvegardes du `settings.json` faites avant le changement de nom gardent le nom `settings.json.officecrew-backup-<data>`.
 

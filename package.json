@@ -6,9 +6,9 @@
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "git+https://gitee.com/anonymous-zero/officecrew.git"
+    "url": "git+https://github.com/musenli-agent/officecrew.git"
   },
-  "homepage": "https://gitee.com/anonymous-zero/officecrew#readme",
+  "homepage": "https://github.com/musenli-agent/officecrew#readme",
   "type": "module",
   "engines": {
     "node": ">=22.12"

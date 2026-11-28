@@ -4,7 +4,7 @@
 
 ## 开始之前
 
-- 对于 bug 和想法，请先在 [issues](https://gitee.com/anonymous-zero/officecrew/issues) 里查找该问题是否已被登记。
+- 对于 bug 和想法，请先在 [issues](https://github.com/musenli-agent/officecrew/issues) 里查找该问题是否已被登记。
 - 对于较大的改动或会改变 OfficeCrew 行为的改动，请先开一个 issue 讨论方案，然后再动手实现。
 - 优先选择小而聚焦的改动。如果改动会改变办公室里显示的内容或发生的事情，请在 pull request 中描述这一行为。
 

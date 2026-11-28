@@ -4,8 +4,8 @@
   "version": "1.0.0",
   "description": "PermissionRequest hook：可在 OfficeCrew 中批准或拒绝 Claude Code 的权限请求，并回答 AskUserQuestion 的提问；终端里的对话框仍会保留，以你先回答的为准。",
   "author": { "name": "Márcio Junior", "url": "https://github.com/marmottajr" },
-  "homepage": "https://gitee.com/anonymous-zero/officecrew#readme",
-  "repository": "https://gitee.com/anonymous-zero/officecrew",
+  "homepage": "https://github.com/musenli-agent/officecrew#readme",
+  "repository": "https://github.com/musenli-agent/officecrew",
   "license": "Apache-2.0",
   "keywords": ["officecrew", "permissoes", "hooks"]
 }

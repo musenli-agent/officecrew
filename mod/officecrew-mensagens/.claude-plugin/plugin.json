@@ -4,8 +4,8 @@
   "version": "1.0.0",
   "description": "把你在 OfficeCrew 中输入的消息（代理面板或终端）送达 Claude Code 会话，就像你亲自在终端里输入的一样。",
   "author": { "name": "Márcio Junior", "url": "https://github.com/marmottajr" },
-  "homepage": "https://gitee.com/anonymous-zero/officecrew#readme",
-  "repository": "https://gitee.com/anonymous-zero/officecrew",
+  "homepage": "https://github.com/musenli-agent/officecrew#readme",
+  "repository": "https://github.com/musenli-agent/officecrew",
   "license": "Apache-2.0",
   "keywords": ["officecrew", "escritorio", "mensagens", "prompt"]
 }

@@ -1,13 +1,16 @@
 # 更新日志
 
 这里记录 OfficeCrew 每个版本更新了什么。每个版本在本文件中都有对应的章节，章节内容会成为
-[GitHub release](https://gitee.com/anonymous-zero/officecrew/releases) 的发布说明（`npm run release`），OfficeCrew 会在
+[GitHub release](https://github.com/musenli-agent/officecrew/releases) 的发布说明（`npm run release`），OfficeCrew 会在
 **设置 › 关于 › 查看更新内容** 中打开它。
 
 格式遵循 [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/)，版本号遵循
 [语义化版本](https://semver.org/lang/pt-BR/)：修复问题升最后一位（0.2.**1**），新增功能升中间一位（0.**3**.0）。
 
 ## [未发布]
+
+- 主仓库迁至 GitHub：`github.com/musenli-agent/officecrew`。项目文件里的仓库、克隆、issues 和发布链接已同步更新；
+  Gitee 的 `gitee.com/anonymous-zero/officecrew` 保留为镜像，两边都会推送。
 
 - 项目协议从 MIT 改为 **Apache-2.0**（针对本分支的修改与新增部分）；上游 Habblaud 代码仍按 MIT 授权，
   MIT 全文与版权声明原样保留在 `LICENSE` 附录，`NOTICE`、`package.json` 及各插件的 license 字段同步更新。

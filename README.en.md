@@ -135,7 +135,7 @@ shrinks on its own.
 ### 1. Get the project
 
 ```bash
-git clone https://gitee.com/anonymous-zero/officecrew.git
+git clone https://github.com/musenli-agent/officecrew.git
 cd officecrew
 npm install
 ```
@@ -301,7 +301,7 @@ in the clear on the network). In Node mode: `OFFICECREW_REMOTE_PORT` and `OFFICE
 ### Updating
 
 The version in use shows up in the top bar, next to "Connected", and in **Settings › About**. Every 6 hours
-OfficeCrew checks GitHub for a new version (the [releases](https://gitee.com/anonymous-zero/officecrew/releases)
+OfficeCrew checks GitHub for a new version (the [releases](https://github.com/musenli-agent/officecrew/releases)
 of this repository). When there is one, the green **New version** badge appears in place of the number, along with a notice and a dot on the
 settings button. **About** has the link to what changed and the **Check now** button (each version's notes
 are also in [`CHANGELOG.md`](CHANGELOG.md)). To update:
@@ -339,7 +339,7 @@ npm run docker:up        # tira o container habblaud e copia os dados do volume 
 - **Variables:** the `HABBLAUD_*` ones no longer work; rename them to `OFFICECREW_*` in `.env` (e.g. `OFFICECREW_BIND`). The
   server and `docker:up` warn you when they find an old one.
 - **Repository:** it's now `github.com/marmottajr/habblaud` (GitHub redirects the old address). To fix your
-  clone: `git remote set-url origin https://gitee.com/anonymous-zero/officecrew.git`. The local folder can keep its
+  clone: `git remote set-url origin https://github.com/musenli-agent/officecrew.git`. The local folder can keep its
   old name.
 - `settings.json` backups made before the switch keep the name `settings.json.habblaud-backup-<data>`.
 
