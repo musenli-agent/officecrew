@@ -11,7 +11,7 @@
 # ---------------------------------------------------------------------------------------------
 # 基础镜像由 digest 固定（两个阶段用同一个），以保证构建可复现；新版本发布时，Dependabot
 #（.github/dependabot.yml，docker 生态）会同时更换 tag 和 digest。
-FROM node:24-alpine@sha256:ebfe2f90462722a7a4de65e91990e97fe0d401c70e0e762c5b53302f905ec1c1 AS builder
+FROM node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5 AS builder
 WORKDIR /app
 
 # 先装依赖：只要 lockfile 不变，这一层就会命中缓存。
@@ -25,7 +25,7 @@ RUN npm run build
 # 阶段 2：精简的运行时。服务端没有运行时依赖（只用 node:* 模块），
 # 所以只需要 dist/ 和 package.json（名称、版本和 "type": "module"）。
 # ---------------------------------------------------------------------------------------------
-FROM node:24-alpine@sha256:ebfe2f90462722a7a4de65e91990e97fe0d401c70e0e762c5b53302f905ec1c1 AS runtime
+FROM node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5 AS runtime
 
 # OFFICECREW_USAGE_DIR：docker-up 在这里以只读方式挂载由 statusline tap 采集到的用量数据。
 ENV NODE_ENV=production \
