@@ -1,0 +1,4 @@
+# 每次通过 --plugin-dir 加载 mod 时由 Claude Code 生成：当前安装版本的类型定义
+#（约 800 KB，每个 Claude Code 版本都会变）以及继承这些生成类型的 tsconfig.json。
+*/.claude-plugin/types/
+*/tsconfig.json

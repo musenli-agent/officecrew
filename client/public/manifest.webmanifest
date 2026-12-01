@@ -1,0 +1,17 @@
+{
+  "name": "OfficeCrew",
+  "short_name": "OfficeCrew",
+  "description": "你的智能体办公室：谁在工作、谁需要你、谁已交付。",
+  "lang": "zh-CN",
+  "start_url": "/?app=1",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#12151d",
+  "theme_color": "#12151d",
+  "icons": [
+    { "src": "/assets/brand/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/assets/brand/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "/assets/brand/apple-touch-icon.png", "sizes": "180x180", "type": "image/png" }
+  ]
+}

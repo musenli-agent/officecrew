@@ -1,0 +1,866 @@
+// 把 Claude Code 的工具调用翻译成可读的活动文本（PT-BR）。
+// 纯代码，供服务器（真实 transcripts）和 demo 模拟器使用。
+import type { ActivityKind, AskQuestion } from './types';
+import { tr } from './i18n';
+
+export interface ActivityDescription {
+  kind: ActivityKind;
+  icon: string;
+  text: string;
+  detail?: string;
+  questions?: AskQuestion[];
+}
+
+const MAX_QUESTIONS = 4;
+const MAX_OPTIONS = 6;
+
+/** AskUserQuestion 的提问，用于在办公室中显示（与其他内容一样脱敏并截断）。 */
+function askQuestions(raw: unknown): AskQuestion[] {
+  const clean = (v: unknown, n: number) => (typeof v === 'string' && v.trim() ? truncate(maskSecrets(v.slice(0, n * 4)), n) : '');
+  const obj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object';
+  // 位置以原始内容为准（包含无效条目）：通过办公室给出的回答按这些位置返回。
+  const qs = Array.isArray(raw) ? raw.slice(0, MAX_QUESTIONS) : [];
+  return qs.flatMap((q, index) => {
+    if (!obj(q)) return [];
+    const question = clean(q.question, 300);
+    if (!question) return [];
+    const opts = Array.isArray(q.options) ? q.options.slice(0, MAX_OPTIONS) : [];
+    const options = opts.flatMap((o, index) => {
+      if (!obj(o)) return [];
+      const label = clean(o.label, 80);
+      if (!label) return [];
+      const description = clean(o.description, 200);
+      return [{ index, label, ...(description ? { description } : {}) }];
+    });
+    const header = clean(q.header, 30);
+    return [{ index, question, ...(header ? { header } : {}), ...(q.multiSelect === true ? { multiSelect: true } : {}), options }];
+  });
+}
+
+const MAX_TEXT = 46;
+const MAX_DETAIL = 300;
+
+/** 合并空格/换行并用省略号截断。 */
+export function truncate(s: string, n: number): string {
+  const one = s.replace(/\s+/g, ' ').trim();
+  return one.length > n ? `${one.slice(0, Math.max(1, n - 1)).trimEnd()}…` : one;
+}
+
+export function basename(p: string): string {
+  const clean = p.replace(/[\\/]+$/, '');
+  const i = Math.max(clean.lastIndexOf('/'), clean.lastIndexOf('\\'));
+  return i >= 0 ? clean.slice(i + 1) : clean;
+}
+
+function domainOf(url: string): string {
+  try {
+    return new URL(url).hostname.replace(/^www\./, '');
+  } catch {
+    return truncate(url, 30);
+  }
+}
+
+function str(v: unknown): string {
+  return typeof v === 'string' ? v : '';
+}
+
+function make(kind: ActivityKind, icon: string, text: string, detail?: string): ActivityDescription {
+  // 先脱敏再截断（被中途截断的密钥会泄漏开头部分）；预先截取只是
+  // 避免在巨大的 heredoc 上运行这些正则。
+  return {
+    kind,
+    icon,
+    text: truncate(maskSecrets(text.slice(0, MAX_TEXT * 8)), MAX_TEXT),
+    ...(detail ? { detail: truncate(maskSecrets(detail.slice(0, MAX_DETAIL * 4)), MAX_DETAIL) } : {}),
+  };
+}
+
+const IMAGE_EXT = /\.(png|jpe?g|gif|webp|svg|bmp|ico|heic)$/i;
+
+// ------------------------------------------------------------------ 密钥
+
+/**
+ * 在文本和详情（命令、prompt、回答、错误）中需要脱敏的密钥模式。
+ * 详情会发到浏览器和 feed：粘贴在 `curl` 里的 token 绝不能出现在那里。
+ */
+const SECRET_PATTERNS: Array<[RegExp, string]> = [
+  // 私钥块（PEM）。
+  [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, tr('[私钥]')],
+  // 带凭据的头部：Authorization、Cookie、X-Api-Key...
+  [/\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|api-key|x-auth-token|private-token)(\s*:\s*)[^'"\n]+/gi, '$1$2***'],
+  // 独立的 Bearer/Basic/Token <值>。
+  [/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/g, '$1 ***'],
+  // 带用户:密码的 URL。
+  [/(\b[a-z][a-z0-9+.-]*:\/\/[^\s:@/'"]+:)[^\s@/'"]+@/gi, '$1***@'],
+  // Webhook：保留主机，去掉含密钥的路径。
+  [/(\bhttps?:\/\/hooks\.slack\.com\/services\/)T[A-Z0-9]+\/B[A-Z0-9]+\/[A-Za-z0-9]+/gi, '$1***'],
+  [/(\bhttps?:\/\/(?:discordapp|discord)\.com\/api\/webhooks\/)\d+\/[A-Za-z0-9_-]+/gi, '$1***'],
+  [/(\bhttps?:\/\/api\.telegram\.org\/bot)\d+:[A-Za-z0-9_-]+/gi, '$1***'],
+  // curl -u 用户:密码 / --user 用户:密码。
+  [/((?:^|\s)(?:-u|--user)\s+['"]?[^\s:'"]+:)[^\s'"]+/g, '$1***'],
+  // --token X、--password=X、--api-key X...
+  [/((?:^|\s)--?(?:token|password|passwd|pass|secret|api-key|apikey|access-token|auth-token)(?:\s+|=))(['"]?)[^\s'"]+\2/gi, '$1$2***$2'],
+  // 敏感名称=值 / "password": "值"（GITHUB_TOKEN、DB_PASSWORD、client_secret、api_key...）。
+  [
+    /\b([A-Za-z0-9_.-]*?(?:token|secret|passw(?:or)?d|pwd|api[_-]?key|access[_-]?key|private[_-]?key|_key|credentials?))(["']?\s*[=:]\s*)(["']?)([^\s"'&;|,}]+)\3/gi,
+    '$1$2$3***$3',
+  ],
+  // 有已知前缀的密钥。
+  [/\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{8,}/g, 'sk-***'],
+  [/\bgh[pousr]_[A-Za-z0-9]{16,}/g, 'gh*_***'],
+  [/\bgithub_pat_[A-Za-z0-9_]{16,}/g, 'github_pat_***'],
+  [/\bglpat-[A-Za-z0-9_-]{16,}/g, 'glpat-***'],
+  [/\bxox[abposr]-[A-Za-z0-9-]{8,}/g, 'xox*-***'],
+  [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, 'AKIA***'],
+  [/\bAIza[0-9A-Za-z_-]{30,}/g, 'AIza***'],
+  [/\b(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{10,}/g, 'sk_***'],
+  // 独立的 npm 和 Hugging Face token（真实 token 的长度；"npm test" 和 "hf" 不受影响）。
+  [/\bnpm_[A-Za-z0-9]{30,}/g, 'npm_***'],
+  [/\bhf_[A-Za-z0-9]{30,}/g, 'hf_***'],
+  // JWT。
+  [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, 'eyJ***'],
+];
+
+/** 在自由文本中脱敏常见密钥（token、密码、密钥）。 */
+export function maskSecrets(s: string): string {
+  let out = s;
+  for (const [re, rep] of SECRET_PATTERNS) out = out.replace(re, rep);
+  return out;
+}
+
+// ------------------------------------------------------------------ shell
+
+/**
+ * 像 shell 那样切分单词（引号和反斜杠），不做任何展开。`$(...)` 和 `` `...` `` 替换
+ * 完整地留在同一个单词内（例如 `NOW=$(date +%s)` 是一个单词）。
+ */
+export function shellWords(s: string): string[] {
+  const out: string[] = [];
+  let cur = '';
+  let has = false;
+  let q: string | null = null;
+  let depth = 0;
+  let tick = false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (q === "'") {
+      if (c === "'") q = null;
+      else cur += c;
+      continue;
+    }
+    if (q === '"') {
+      if (c === '"') q = null;
+      else if (c === '\\' && i + 1 < s.length && '"\\$`'.includes(s[i + 1])) cur += s[++i];
+      else cur += c;
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      q = c;
+      has = true;
+    } else if (c === '\\' && i + 1 < s.length) {
+      cur += s[++i];
+      has = true;
+    } else if (c === '`') {
+      tick = !tick;
+      cur += c;
+      has = true;
+    } else if (c === '$' && s[i + 1] === '(') {
+      depth++;
+      cur += '$(';
+      i++;
+      has = true;
+    } else if (depth && c === '(') {
+      depth++;
+      cur += c;
+    } else if (depth && c === ')') {
+      depth--;
+      cur += c;
+    } else if (/\s/.test(c) && !depth && !tick) {
+      if (has) out.push(cur);
+      cur = '';
+      has = false;
+    } else {
+      cur += c;
+      has = true;
+    }
+  }
+  if (has) out.push(cur);
+  return out;
+}
+
+/** 按顶层运算符（`|`、`||`、`&&`、`;`、`&`）切分一行，跳过引号和子 shell 内部。 */
+export function splitShell(line: string): string[] {
+  const segs: string[] = [];
+  let start = 0;
+  let q: string | null = null;
+  let depth = 0;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (q) {
+      if (c === '\\' && q !== "'") i++;
+      else if (c === q) q = null;
+      continue;
+    }
+    if (c === '\\') {
+      i++;
+      continue;
+    }
+    if (c === "'" || c === '"' || c === '`') {
+      q = c;
+      continue;
+    }
+    if (c === '(') depth++;
+    else if (c === ')') depth = Math.max(0, depth - 1);
+    if (depth) continue;
+    let len = 0;
+    if ((c === '&' && line[i + 1] === '&') || (c === '|' && line[i + 1] === '|')) len = 2;
+    else if (c === '|' || c === ';') len = 1;
+    else if (c === '&' && line[i - 1] !== '>' && line[i - 1] !== '<' && line[i + 1] !== '>') len = 1;
+    if (!len) continue;
+    segs.push(line.slice(start, i));
+    i += len - 1;
+    start = i + 1;
+  }
+  segs.push(line.slice(start));
+  return segs.map((s) => s.trim()).filter(Boolean);
+}
+
+const ASSIGN = /^[A-Za-z_][A-Za-z0-9_]*=/;
+/**
+ * 只改变命令运行方式的那些前缀（"真正的"命令在其后），以及各自需要单独跟一个值的选项
+ * （例如 `nice -n 10`、`npx -p 包名`、`sudo -u 某人`）。
+ */
+const WRAPPERS: Record<string, ReadonlySet<string>> = {
+  sudo: new Set(['-u', '-g', '-p', '-C', '-h', '-U']),
+  time: new Set(),
+  nohup: new Set(),
+  exec: new Set(['-a']),
+  builtin: new Set(),
+  nice: new Set(['-n']),
+  caffeinate: new Set(['-t', '-w']),
+  stdbuf: new Set(),
+  unbuffer: new Set(),
+  command: new Set(),
+  npx: new Set(['-p', '--package', '-c', '--call']),
+  bunx: new Set(['-p', '--package']),
+  env: new Set(['-u', '-C', '-S', '--unset', '--chdir']),
+};
+
+/** 去掉赋值（`X=1`）、前缀（`nohup`、`npx -y`、`timeout 30`...）并返回真正的命令。 */
+function stripWrappers(words: string[]): string[] {
+  let w = words.slice();
+  for (let guard = 0; guard < 12 && w.length; guard++) {
+    const head = w[0];
+    if (ASSIGN.test(head)) {
+      w = w.slice(1);
+      continue;
+    }
+    if (head === '(' || head === '{' || head === '!') {
+      w = w.slice(1);
+      continue;
+    }
+    if (head === 'command' && (w[1] === '-v' || w[1] === '-V')) break;
+    if (head === 'timeout' || head === 'gtimeout') {
+      let i = 1;
+      while (i < w.length && w[i].startsWith('-')) i += w[i] === '-s' || w[i] === '-k' ? 2 : 1;
+      w = w.slice(i + 1);
+      continue;
+    }
+    if ((head === 'pnpm' || head === 'yarn') && (w[1] === 'dlx' || w[1] === 'exec')) {
+      w = w.slice(2);
+      continue;
+    }
+    if (head === 'npm' && w[1] === 'exec') {
+      w = w.slice(2);
+      continue;
+    }
+    const valued = Object.hasOwn(WRAPPERS, head) ? WRAPPERS[head] : undefined;
+    // 只有前缀（`env`、`time`）时，它本身就是命令。
+    if (!valued || w.length === 1) break;
+    let i = 1;
+    while (i < w.length && w[i].startsWith('-') && w[i] !== '--') i += valued.has(w[i]) ? 2 : 1;
+    if (w[i] === '--') i++;
+    w = w.slice(i);
+  }
+  while (w.length && /^[)}]$/.test(w[w.length - 1])) w = w.slice(0, -1);
+  return w;
+}
+
+/** 接收标准输出的文件（`> arquivo`、`>>arquivo`、`1> arquivo`），如果有。 */
+function stdoutTarget(args: string[]): string | undefined {
+  for (let i = 0; i < args.length; i++) {
+    const m = /^1?(>>?)(.*)$/.exec(args[i]);
+    if (m) return m[2] || args[i + 1];
+  }
+  return undefined;
+}
+
+/** 不说明 agent 在做什么的片段（准备工作）：`cd`、`X=1`、`set -e`、`sleep 2`、`echo`... */
+function isNoise(words: string[]): boolean {
+  if (!words.length) return true;
+  const [head] = words;
+  if (words.every((x) => ASSIGN.test(x))) return true;
+  if (head === 'export' || head === 'unset' || head === 'local' || head === 'readonly') return words.slice(1).every((x) => ASSIGN.test(x) || /^[A-Za-z_]\w*$/.test(x) || x.startsWith('-'));
+  if ((head === 'echo' || head === 'printf') && stdoutTarget(words.slice(1))) return false;
+  return /^(cd|pushd|popd|set|shopt|source|\.|true|false|:|trap|ulimit|umask|clear|sleep|echo|printf|do|done|then|fi|else|esac)$/.test(head);
+}
+
+/** 属于重定向的词（以及单独给出的目标）会从参数列表中移除。 */
+function withoutRedirects(args: string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (/^\d*(?:>>?|<<?<?|>&|&>)$/.test(a)) {
+      i++;
+      continue;
+    }
+    if (/^\d*(?:>>?|<<?<?|>&|&>)/.test(a)) continue;
+    out.push(a);
+  }
+  return out;
+}
+
+/** 位置参数，跳过选项（以及 `valued` 中列出的、带值的选项的值）。 */
+function positionals(args: string[], valued: ReadonlySet<string> = new Set()): string[] {
+  const out: string[] = [];
+  const clean = withoutRedirects(args);
+  for (let i = 0; i < clean.length; i++) {
+    const a = clean[i];
+    if (a === '--') {
+      out.push(...clean.slice(i + 1));
+      break;
+    }
+    if (a.startsWith('-') && a.length > 1) {
+      if (valued.has(a)) i++;
+      continue;
+    }
+    out.push(a);
+  }
+  return out;
+}
+
+const looksLikeFile = (t: string) => !!t && !t.includes('$') && !/^\d+$/.test(t) && t !== '-';
+
+/** "a.ts"、"a.ts e b.ts"、"a.ts e mais 3"（没有可读文件时为 undefined）。 */
+function filesLabel(files: string[]): string | undefined {
+  const names = files.filter(looksLikeFile).map((f) => basename(f) || f);
+  if (!names.length) return undefined;
+  if (names.length === 1) return names[0];
+  if (names.length === 2) return `${names[0]} e ${names[1]}`;
+  return tr('{0} 及其他 {1} 项', [names[0], names.length - 1]);
+}
+
+const GREP_VALUED = new Set(['-e', '-f', '-A', '-B', '-C', '-m', '-d', '-D', '--regexp', '--file', '--max-count', '--context', '--include', '--exclude', '--exclude-dir', '-g', '-t', '-T', '--glob', '--type', '--type-not', '-j', '--threads', '-M', '--max-columns']);
+const CURL_VALUED = new Set([
+  '-H', '-d', '-X', '-o', '-u', '-A', '-e', '-b', '-c', '-F', '-T', '-w', '-m', '-x', '-K', '-r', '-E', '-U', '-Y', '-y', '-z', '-P', '-Q',
+  '--header', '--data', '--data-raw', '--data-binary', '--data-urlencode', '--json', '--request', '--output', '--user', '--user-agent',
+  '--referer', '--cookie', '--cookie-jar', '--form', '--upload-file', '--write-out', '--max-time', '--connect-timeout', '--proxy',
+  '--retry', '--retry-delay', '--cacert', '--cert', '--key', '--resolve', '--interface', '--limit-rate', '--range', '--config',
+  // wget
+  '-O', '-P', '-t', '-T', '--output-document', '--directory-prefix', '--tries', '--timeout', '--password', '--http-user', '--http-password',
+]);
+
+/** "Testando a API local (:4763/api/snapshot)" 或 "Chamando api.github.com"。 */
+function describeHttp(args: string[]): string {
+  let target: string | undefined;
+  const clean = withoutRedirects(args);
+  for (let i = 0; i < clean.length; i++) {
+    const a = clean[i];
+    if (a === '--url') {
+      target = clean[i + 1];
+      break;
+    }
+    if (a.startsWith('-')) {
+      if (CURL_VALUED.has(a)) i++;
+      continue;
+    }
+    if (/^(?:https?:\/\/)?(?:localhost|\[[0-9a-f:]+\]|[\w-]+(?:\.[\w-]+)+)(?::\d+)?(?:[/?#]\S*)?$/i.test(a)) {
+      target = a;
+      break;
+    }
+  }
+  if (!target) return tr('发送 HTTP 请求');
+  let url: URL;
+  try {
+    url = new URL(/^https?:\/\//i.test(target) ? target : `http://${target}`);
+  } catch {
+    return tr('发送 HTTP 请求');
+  }
+  const host = url.hostname.replace(/^\[|\]$/g, '');
+  if (host === 'localhost' || host === '0.0.0.0' || host === '::1' || /^127\./.test(host)) {
+    const path = `${url.port ? `:${url.port}` : ''}${url.pathname === '/' && !url.port ? '/' : url.pathname}`;
+    return `${url.pathname.startsWith('/api') ? tr('测试本地 API') : tr('测试本地服务器')} (${truncate(path, 22)})`;
+  }
+  return tr('调用 {0}', [host.replace(/^www\./, '')]);
+}
+
+/** 葡萄牙语描述有时已经出现在 Bash 的 `description` 中；英语的则不能用作显示文本。 */
+export function looksPortuguese(s: string): boolean {
+  const pt = (s.match(/\b(de|da|do|das|dos|para|pra|com|em|no|na|nos|nas|um|uma|os|as|que|por|sem|ao|aos|pelo|pela|e|o)\b/gi) ?? []).length;
+  const accents = (s.match(/[ãõçáéíóúâêôà]/gi) ?? []).length;
+  const gerund = (s.match(/\b\w+(?:ando|endo|indo)\b/gi) ?? []).length;
+  const en = (s.match(/\b(the|of|to|for|with|and|in|on|from|an|by|into|all|its|is|are|run|check|start|stop|show|list|get|read|count|find|kill|build|test|verify|wait|open|print|fetch|install|update|create|remove|screenshot)\b/gi) ?? []).length;
+  return pt + gerund + accents * 2 > en;
+}
+
+const LANG: Record<string, string> = { node: 'Node', python: 'Python', python3: 'Python', ruby: 'Ruby', php: 'PHP', deno: 'Deno', bun: 'Bun', tsx: 'TypeScript', 'ts-node': 'TypeScript', perl: 'Perl' };
+
+const GIT_TEXT: Record<string, [string, string]> = {
+  commit: ['📦', tr('提交代码')],
+  push: ['🚀', tr('推送提交（git push）')],
+  pull: ['⬇️', tr('从远程拉取（git pull）')],
+  fetch: ['⬇️', tr('从远程获取（git fetch）')],
+  checkout: ['🌿', tr('切换分支')],
+  switch: ['🌿', tr('切换分支')],
+  merge: ['🔀', tr('合并中')],
+  rebase: ['🔀', tr('变基中')],
+  status: ['🌿', tr('检查 Git 状态')],
+  diff: ['🌿', tr('审阅修改（diff）')],
+  show: ['🌿', tr('查看提交（git show）')],
+  log: ['🌿', tr('阅读 Git 历史')],
+  add: ['🌿', tr('暂存文件（git add）')],
+  stash: ['🌿', tr('贮藏修改（stash）')],
+  clone: ['⬇️', tr('克隆仓库')],
+  branch: ['🌿', tr('检查分支')],
+  worktree: ['🌿', tr('管理工作树')],
+  reset: ['🌿', tr('撤销修改（git reset）')],
+  restore: ['🌿', tr('恢复文件（git restore）')],
+  tag: ['🏷️', tr('管理标签')],
+  blame: ['🌿', tr('查看每行代码的修改者')],
+  'cherry-pick': ['🍒', tr('拣选提交（cherry-pick）')],
+};
+
+const READER_VALUED: Record<string, ReadonlySet<string>> = {
+  head: new Set(['-n', '-c', '--lines', '--bytes']),
+  tail: new Set(['-n', '-c', '-s', '--lines', '--bytes']),
+  sed: new Set(['-e', '-f', '-l']),
+  gsed: new Set(['-e', '-f', '-l']),
+  awk: new Set(['-F', '-v', '-f']),
+  gawk: new Set(['-F', '-v', '-f']),
+  jq: new Set(['-f', '--indent', '--tab']),
+  sort: new Set(['-k', '-t', '-o', '-S', '-T']),
+  cut: new Set(['-d', '-f', '-c', '-b']),
+  column: new Set(['-s', '-c', '-o']),
+  bat: new Set(['-l', '--language', '-r', '--line-range', '-H', '--highlight-line', '--style']),
+  less: new Set(['-p', '-x', '-y', '-z']),
+};
+
+/** 描述一个已去掉前缀的命令。undefined = 无法识别。 */
+function describeWords(w: string[], depth: number): ActivityDescription | undefined {
+  if (!w.length) return undefined;
+  const prog = basename(w[0]);
+  const args = w.slice(1);
+  const text = w.join(' ');
+  const mk = (kind: ActivityKind, icon: string, t: string) => make(kind, icon, t);
+
+  if (/\b(vitest|jest|pytest|phpunit|mocha|ava|rspec)\b|\b(go|cargo|deno|bun)\s+test\b|playwright\s+test|\b(npm|pnpm|yarn|bun)\s+(run\s+)?test\b|\bnode\s+--test\b|-m\s+(pytest|unittest)\b/.test(text)) {
+    return mk('test', '🧪', tr('运行测试'));
+  }
+  if (prog === 'git') {
+    let i = 0;
+    while (i < args.length && args[i].startsWith('-')) i += args[i] === '-C' || args[i] === '-c' ? 2 : 1;
+    const sub = args[i] ?? '';
+    const [icon, t] = GIT_TEXT[sub] ?? ['🌿', sub ? `git ${sub}` : tr('使用 Git')];
+    return mk('git', icon, t);
+  }
+  if (prog === 'gh') return mk('git', '🐙', tr('GitHub CLI：gh {0}', [args.slice(0, 2).join(' ')]).trim());
+  if (/\b(npm|pnpm|yarn|bun)\s+(i|install|add|ci)\b|\bpip3?\s+install\b|\bbrew\s+install\b|\bcomposer\s+(install|require)\b|\bpoetry\s+(add|install)\b|\bcargo\s+add\b|\bgo\s+get\b|\buv\s+(add|sync|pip\s+install)\b/.test(text)) {
+    return mk('run', '📦', tr('安装依赖'));
+  }
+  if ((prog === 'tsc' && args.includes('--noEmit')) || /\b(npm|pnpm|yarn|bun)\s+(run\s+)?(typecheck|type-check|check-types)\b/.test(text)) {
+    return mk('run', '🔍', tr('检查类型（TypeScript）'));
+  }
+  if (/\b(npm|pnpm|yarn|bun)\s+(run\s+)?build\b|\bvite\s+build\b|^tsc\b|\bwebpack\b|\bcargo\s+build\b|\bgo\s+build\b|^make\b|\bgradle\b|\bmvn\b|\besbuild\b|\brollup\b/.test(text)) {
+    return mk('run', '🏗️', tr('构建项目'));
+  }
+  if (/\b(npm|pnpm|yarn|bun)\s+(run\s+)?(dev|start|serve|preview)\b|^vite(\s|$)(?!build)|^(next|nuxt|astro)\s+dev\b|^expo\s+start\b|^nodemon\b|^tsx\s+watch\b/.test(text)) {
+    return mk('run', '▶️', /\bpreview\b/.test(text) ? tr('启动构建预览') : tr('启动开发服务器'));
+  }
+  if (/\b(eslint|prettier|ruff|black|biome|rubocop|phpcs|stylelint|oxlint)\b|\b(npm|pnpm|yarn)\s+(run\s+)?(lint|format)\b/.test(text)) {
+    return mk('run', '🧹', tr('运行代码检查'));
+  }
+  if (/^(npm|pnpm|yarn|bun)$/.test(prog) && args[0] === 'run' && args[1]) return mk('run', '▶️', tr('运行脚本 {0}', [args[1]]));
+  if (prog === 'docker' || prog === 'docker-compose') return mk('run', '🐳', tr('Docker：{0}', [args.filter((a) => !a.startsWith('-')).slice(0, 2).join(' ')]).trim());
+  if (/^(kubectl|helm|terraform|aws|gcloud|az|flyctl|fly|vercel|wrangler|netlify|railway)$/.test(prog)) return mk('run', '☁️', tr('云端操作（{0}）', [prog]));
+  if (/^(curl|wget|http|https|xh)$/.test(prog)) return mk('web', '🌐', describeHttp(args));
+  if (/^(psql|mysql|sqlite3|redis-cli|mongosh|mongo|duckdb)$/.test(prog)) return mk('run', '🗄️', tr('查询数据库'));
+  if (/^(rg|grep|egrep|fgrep|ag|ack|git-grep)$/.test(prog)) {
+    const e = args.findIndex((a) => a === '-e' || a === '--regexp');
+    const pat = e >= 0 ? args[e + 1] : positionals(args, GREP_VALUED)[0];
+    const shown = pat?.replace(/\\\|/g, ' | ').replace(/\\([.()[\]{}+?*^$])/g, '$1');
+    return mk('search', '🔎', shown ? tr('搜索“{0}”', [truncate(shown, 24)]) : tr('搜索代码'));
+  }
+  if (/^(ls|find|tree|fd|du|df|eza|exa)$/.test(prog)) return mk('read', '📂', tr('浏览文件夹'));
+  if (prog === 'cd' || prog === 'pushd') return mk('read', '📂', tr('切换文件夹'));
+  if (prog === 'cat' || prog === 'tee' || prog === 'echo' || prog === 'printf') {
+    // `cat > arquivo <<EOF`、`cat <<'EOF' >> arquivo`、`echo x > arquivo`、`tee [-a] arquivo`：在写入。
+    const written = prog === 'tee' ? positionals(args)[0] : stdoutTarget(args);
+    if (written && looksLikeFile(written) && written !== '/dev/null') return mk('write', '📝', tr('写入 {0}', [basename(written)]));
+    if (prog === 'tee') return mk('write', '📝', tr('写入文件'));
+    if (prog !== 'cat') return mk('run', '💬', tr('在终端输出文本'));
+  }
+  if (/^(sed|gsed|perl)$/.test(prog) && args.some((a) => /^-i|^--in-place|^-pi/.test(a))) {
+    const last = positionals(args, new Set(['-e', '-f'])).pop();
+    return mk('edit', '✏️', last && looksLikeFile(last) && /[./]/.test(last) ? tr('编辑 {0}', [basename(last)]) : tr('通过终端编辑'));
+  }
+  if (/^(cat|head|tail|less|more|bat|nl|sed|gsed|awk|gawk|jq|wc|strings|xxd|od|hexdump|column|sort|uniq|cut)$/.test(prog)) {
+    // jq --arg 名称 值：两个值。
+    const jqArgs = prog === 'jq' ? args.filter((_, i) => !/^--(arg|argjson|slurpfile|rawfile)$/.test(args[i - 1] ?? '') && !/^--(arg|argjson|slurpfile|rawfile)$/.test(args[i - 2] ?? '')) : args;
+    let files = positionals(jqArgs, READER_VALUED[prog]);
+    // sed/awk/jq：第一个位置参数是程序/过滤器，不是文件。
+    if (/^(sed|gsed|awk|gawk|jq)$/.test(prog) && !args.includes('-e') && !args.includes('-f')) files = files.slice(1);
+    const label = filesLabel(files);
+    if (prog === 'wc') {
+      const n = files.filter(looksLikeFile).length;
+      return mk('read', '🔢', n > 2 ? tr('统计 {0} 个文件的行数', [n]) : label ? tr('统计 {0} 的行数', [label]) : tr('统计行数'));
+    }
+    if (prog === 'tail' && args.some((a) => a === '-f' || a === '-F')) return mk('read', '📜', label ? tr('跟踪 {0}', [label]) : tr('跟踪日志'));
+    if (prog === 'jq' && !label) return mk('read', '🔎', tr('筛选 JSON'));
+    if (/^(sort|uniq|cut|column)$/.test(prog) && !label) return undefined;
+    return mk('read', '📖', label ? tr('读取 {0}', [label]) : tr('读取文件'));
+  }
+  if (/^(rm|mv|cp|mkdir|rmdir|touch|chmod|chown|ln|rsync|tar|zip|unzip|gzip|gunzip|xattr)$/.test(prog)) return mk('run', '🗂️', tr('整理文件'));
+  if (prog === 'sleep' || prog === 'wait') return mk('wait', '⏳', tr('等待片刻'));
+  if (prog === 'open' || prog === 'xdg-open') return mk('run', '🖥️', tr('在电脑上打开'));
+  if (/^(code|cursor|subl|vim|nvim|nano|emacs)$/.test(prog)) return mk('edit', '✏️', tr('在编辑器中打开'));
+  if (/^(pkill|kill|killall)$/.test(prog)) return mk('run', '🛑', tr('停止进程'));
+  if (prog === 'lsof') {
+    const port = args.map((a) => /^(?:-i)?(?:tcp)?:(\d{2,5})$/i.exec(a)?.[1]).find(Boolean);
+    return mk('run', '🔌', port ? tr('检查端口 {0} 的占用情况', [port]) : tr('检查进程和端口'));
+  }
+  if (/^(ps|pgrep|top|htop|jobs)$/.test(prog)) return mk('run', '🔍', tr('检查进程'));
+  if (/^(which|whereis|type)$/.test(prog) || (prog === 'command' && /^-[vV]$/.test(args[0] ?? ''))) return mk('search', '🔎', tr('查找程序'));
+  if (/^(diff|cmp|comm|colordiff|delta)$/.test(prog)) return mk('read', '🔀', tr('比较文件'));
+  if (prog === 'date') return mk('run', '🕒', tr('检查日期和时间'));
+  if (prog === 'env' || prog === 'printenv') return mk('run', '🔍', tr('检查环境变量'));
+  if (/^(stat|file|md5|md5sum|shasum|sha256sum|realpath|readlink)$/.test(prog)) return mk('read', '🔍', tr('检查文件'));
+  if (prog === 'claude') return mk('run', '🤖', tr('运行 Claude Code'));
+  if (/^(pbcopy|pbpaste)$/.test(prog)) return mk('run', '📋', tr('使用剪贴板'));
+  if (/^(bash|sh|zsh|fish)$/.test(prog)) {
+    const c = args.indexOf('-c');
+    if (c >= 0 && args[c + 1] && depth < 3) return describeLine(args[c + 1], depth + 1).desc;
+    const script = positionals(args).find(looksLikeFile);
+    return mk('run', '▶️', script ? tr('运行 {0}', [basename(script)]) : tr('运行 Shell 脚本'));
+  }
+  if (/^(node|python3?|ruby|php|deno|bun|tsx|ts-node|perl|java)$/.test(prog) || (prog === 'go' && args[0] === 'run')) {
+    // 忽略选项、重定向/heredoc 和内联代码（-e/-c '...'）。
+    const list = withoutRedirects(prog === 'go' ? args.slice(1) : args);
+    const script = list.find((t, i) => !t.startsWith('-') && !/^-[ecpr]$|^--(eval|print|import|require|loader)$/.test(list[i - 1] ?? '') && /[./]/.test(t) && !/^\d+(\.\d+)*$/.test(t));
+    if (script && !/^(-m|-c)$/.test(list[0] ?? '')) return mk('run', '▶️', tr('运行 {0}', [basename(script)]));
+    if (list[0] === '-m' && list[1]) return mk('run', '▶️', tr('运行模块 {0}', [list[1]]));
+    return mk('run', '▶️', tr('运行 {0} 脚本', [LANG[prog] ?? prog]));
+  }
+  if (/^(\.{0,2}[\\/]|~[\\/])/.test(w[0]) || /\.(sh|bash|zsh|py|rb|mjs|js|ts)$/.test(w[0])) return mk('run', '▶️', tr('运行 {0}', [prog]));
+  return undefined;
+}
+
+interface LineDescription {
+  desc?: ActivityDescription;
+  /** 找到的主程序（用于没有描述时的通用文本）。 */
+  prog?: string;
+}
+
+/** 描述一段 shell 中第一行"真正的"命令。 */
+function describeLine(text: string, depth: number): LineDescription {
+  const lines = text.replace(/\\\r?\n/g, ' ').split(/\r?\n/);
+  for (let li = 0; li < lines.length; li++) {
+    const line = lines[li].trim();
+    if (!line || line.startsWith('#')) continue;
+    const segs = splitShell(line);
+    let main: string[] | undefined;
+    let mainIdx = -1;
+    for (let i = 0; i < segs.length; i++) {
+      let seg = segs[i];
+      // 整个子 shell `( ... )` 或分组 `{ ...; }`：看内部。
+      if (/^\(.*\)$/.test(seg) && depth < 3) {
+        const inner = describeLine(seg.slice(1, -1), depth + 1);
+        if (inner.desc || inner.prog) return inner;
+        continue;
+      }
+      seg = seg.replace(/^\{\s*/, '');
+      const words = stripWrappers(shellWords(seg));
+      if (isNoise(words)) continue;
+      main = words;
+      mainIdx = i;
+      break;
+    }
+    if (!main) {
+      // 这一行只有准备工作（例如 `S=/tmp/x`、`cd pasta`）：继续看下一行 —— 除非
+      // 它就是最后一行；那就描述这里有的内容（例如单独的 `sleep 5`）。
+      if (lines.slice(li + 1).some((l) => l.trim() && !l.trim().startsWith('#'))) continue;
+      const words = stripWrappers(shellWords(segs[0] ?? ''));
+      return { desc: describeWords(words, depth), prog: words[0] };
+    }
+    // 循环和条件：重要的是主体（`do ...` / `then ...`），在同一行或下一行。
+    if (/^(for|while|until|if|select)$/.test(main[0]) && depth < 3) {
+      const rest = segs.slice(mainIdx + 1).join('; ');
+      const body = /^(?:do|then)\b\s*(.*)$/s.exec(rest.replace(/^.*?;\s*(?=(do|then)\b)/s, ''))?.[1]?.trim();
+      const next = [body, ...lines.slice(li + 1)].filter((l) => l && l.trim() && !/^(done|fi|else|esac)\b/.test(l.trim())).join('\n');
+      const inner = next ? describeLine(next, depth + 1) : {};
+      return inner.desc ? inner : { desc: make('run', '🔁', tr('批量重复执行命令')) };
+    }
+    return { desc: describeWords(main, depth), prog: main[0] };
+  }
+  return {};
+}
+
+/**
+ * 用葡萄牙语描述一条 shell 命令（Bash 工具）。启发式规则取第一行
+ * 带真正命令的内容（跳过 `X=1`、`cd`、`set -e`、注释），取第一个有用的片段
+ * （`|`、`&&`、`;` 之前）及其参数。Bash 的 `description` 只有在葡萄牙语时才会
+ * 变成文本（模型通常用英语写它）；否则放进详情。
+ */
+export function describeCommand(command: string, description?: string): ActivityDescription {
+  const detail = command.trim();
+  let found: LineDescription = {};
+  try {
+    found = describeLine(detail.slice(0, 8_000), 0);
+  } catch {
+    found = {}; // 命令太奇怪，启发式规则无法识别：回退到通用文本
+  }
+  if (found.desc) return make(found.desc.kind, found.desc.icon, found.desc.text, detail);
+  const desc = description?.trim();
+  if (desc && looksPortuguese(desc)) return make('run', '💻', desc, detail);
+  const prog = basename(found.prog ?? '');
+  const text = /^[A-Za-z][\w.+-]{0,23}$/.test(prog) ? tr('运行 {0}｜Rodando {0}', [prog]) : tr('在终端运行命令');
+  return make('run', '💻', text, desc ? `${desc} — ${detail}` : detail);
+}
+
+function humanize(id: string): string {
+  return id
+    .replace(/[_-]+/g, ' ')
+    .replace(/([a-z])([A-Z])/g, '$1 $2')
+    .trim()
+    .toLowerCase();
+}
+
+function describeMcp(name: string, input: Record<string, unknown>): ActivityDescription {
+  const [, server = '', ...rest] = name.split('__');
+  const tool = rest.join('__');
+  const srv = server.replace(/^claude_ai_/, '');
+  if (/playwright|chrome|browser|puppeteer/i.test(srv)) {
+    const url = str(input.url);
+    if (/navigate/.test(tool)) return make('browser', '🧭', url ? tr('打开 {0}', [domainOf(url)]) : tr('浏览网页'), url);
+    if (/screenshot/.test(tool)) return make('browser', '📸', tr('截取页面截图'));
+    if (/click/.test(tool)) return make('browser', '🖱️', tr('点击页面'));
+    if (/type|fill|form/.test(tool)) return make('browser', '⌨️', tr('填写表单'));
+    if (/snapshot|read|get_page|find/.test(tool)) return make('browser', '🧭', tr('阅读页面'));
+    return make('browser', '🧭', tr('浏览器：{0}', [humanize(tool)]));
+  }
+  if (/github/i.test(srv)) return make('mcp', '🐙', `GitHub: ${humanize(tool)}`);
+  if (/gmail|mail/i.test(srv)) return make('mcp', '✉️', `E-mail: ${humanize(tool)}`);
+  if (/drive|docs|notion|confluence/i.test(srv)) return make('mcp', '📄', `${srv}: ${humanize(tool)}`);
+  if (/sql|postgres|mysql|mongo|elastic|redis|db/i.test(srv)) return make('mcp', '🗄️', tr('数据库（{0}）：{1}', [srv, humanize(tool)]));
+  return make('mcp', '🔌', `${srv}: ${humanize(tool)}`);
+}
+
+/** 描述一次 Claude Code 工具调用。 */
+export function describeTool(name: string, rawInput: unknown): ActivityDescription {
+  const input = (rawInput && typeof rawInput === 'object' ? rawInput : {}) as Record<string, unknown>;
+  const file = str(input.file_path) || str(input.notebook_path) || str(input.path);
+
+  switch (name) {
+    case 'Read':
+      if (IMAGE_EXT.test(file)) return make('read', '🖼️', tr('查看 {0}｜Olhando {0}', [basename(file)]), file);
+      if (/\.pdf$/i.test(file)) return make('read', '📕', tr('读取 {0}', [basename(file)]), file);
+      return make('read', '📖', file ? tr('读取 {0}', [basename(file)]) : tr('读取文件'), file);
+    case 'Edit':
+    case 'MultiEdit':
+      return make('edit', '✏️', file ? tr('编辑 {0}', [basename(file)]) : tr('编辑文件'), file);
+    case 'Write':
+      return make('write', '📝', file ? tr('写入 {0}', [basename(file)]) : tr('写入文件'), file);
+    case 'NotebookEdit':
+      return make('edit', '📓', tr('编辑笔记本 {0}', [basename(file)]), file);
+    case 'Glob':
+      return make('search', '🔎', tr('查找 {0}', [truncate(str(input.pattern) || tr('文件'), 30)]), str(input.pattern));
+    case 'Grep': {
+      const pat = str(input.pattern);
+      return make('search', '🔎', pat ? tr('搜索“{0}”', [truncate(pat, 26)]) : tr('搜索代码'), pat);
+    }
+    case 'LS':
+      return make('read', '📂', tr('列出 {0}', [basename(file) || tr('文件夹｜pasta')]), file);
+    case 'Bash':
+      return describeCommand(str(input.command), str(input.description));
+    case 'BashOutput':
+    case 'TaskOutput':
+      return make('run', '📟', tr('检查终端输出'));
+    case 'Monitor':
+      return make('run', '📟', tr('监控进程'), str(input.description) || str(input.command));
+    case 'KillShell':
+    case 'KillBash':
+    case 'TaskStop':
+      return make('run', '🛑', tr('停止进程'));
+    case 'WebSearch': {
+      const q = str(input.query);
+      return make('web', '🌐', q ? tr('在网上搜索“{0}”', [truncate(q, 28)]) : tr('搜索网页'), q);
+    }
+    case 'WebFetch': {
+      const url = str(input.url);
+      return make('web', '🌐', url ? tr('读取 {0}', [domainOf(url)]) : tr('阅读网页'), url);
+    }
+    case 'TodoWrite': {
+      const todos = Array.isArray(input.todos) ? input.todos.filter((t): t is Record<string, unknown> => !!t && typeof t === 'object') : [];
+      const done = todos.filter((t) => t.status === 'completed').length;
+      return make('plan', '🗒️', tr('更新任务列表'), todos.length ? tr('已完成 {0}/{1}', [done, todos.length]) : undefined);
+    }
+    case 'TaskCreate':
+      return make('plan', '🗒️', tr('新任务：{0}', [str(input.subject) || tr('未命名')]), str(input.description));
+    case 'TaskUpdate': {
+      const st = str(input.status);
+      if (st === 'completed') return make('plan', '✅', tr('已完成任务 #{0}', [str(input.taskId)]));
+      if (st === 'in_progress') return make('plan', '🗒️', tr('已开始任务 #{0}', [str(input.taskId)]));
+      return make('plan', '🗒️', tr('更新任务 #{0}', [str(input.taskId)]));
+    }
+    case 'TaskList':
+    case 'TaskGet':
+      return make('plan', '🗒️', tr('检查任务'));
+    case 'EnterPlanMode':
+      return make('plan', '🧭', tr('进入计划模式'));
+    case 'ExitPlanMode':
+      return make('plan', '🧭', tr('展示计划'));
+    case 'Agent':
+    case 'Task': {
+      const d = str(input.description);
+      const type = str(input.subagent_type);
+      return make('delegate', '👥', d ? tr('委派：{0}', [d]) : tr('调用子智能体｜Chamando um subagente'), [type, str(input.prompt)].filter(Boolean).join(' — '));
+    }
+    case 'Workflow':
+      return make('delegate', '🕸️', tr('编排工作流'));
+    case 'StructuredOutput':
+      return make('communicate', '📤', tr('交付结果'));
+    case 'ListAgents':
+      return make('communicate', '👥', tr('查看团队状态'));
+    case 'SendMessage':
+      return make('communicate', '💬', tr('发送给 {0}', [str(input.to) || tr('其他智能体')]), str(input.message));
+    case 'AskUserQuestion': {
+      const qs = Array.isArray(input.questions) ? (input.questions as Array<Record<string, unknown>>) : [];
+      const questions = askQuestions(qs);
+      return { ...make('ask', '❓', tr('向你提问'), qs[0] ? str(qs[0].question) : undefined), ...(questions.length ? { questions } : {}) };
+    }
+    case 'Skill':
+      return make('skill', '🧩', tr('使用 {0} 技能', [str(input.skill) || str(input.command)]));
+    case 'SlashCommand':
+      return make('skill', '⌨️', tr('运行 {0}｜Rodando {0}', [str(input.command)]));
+    case 'ToolSearch':
+      return make('other', '🧰', tr('查找工具'));
+    case 'ListMcpResourcesTool':
+    case 'ReadMcpResourceTool':
+      return make('mcp', '🔌', tr('读取 MCP 资源'));
+    case 'Artifact':
+      return make('other', '🖼️', tr('发布页面'));
+    case 'ArtifactData':
+    case 'ArtifactComments':
+      return make('other', '🖼️', tr('更新已发布页面'));
+    case 'CronCreate':
+    case 'CronDelete':
+    case 'CronList':
+    case 'ScheduleWakeup':
+    case 'RemoteTrigger':
+      return make('plan', '⏰', tr('安排定时任务'));
+    case 'EnterWorktree':
+    case 'ExitWorktree':
+      return make('git', '🌿', tr('切换工作树'));
+    case 'PushNotification':
+    case 'SendUserFile':
+      return make('communicate', '📣', tr('向你发送内容'));
+    default:
+      if (name.startsWith('mcp__')) return describeMcp(name, input);
+      return make('other', '🛠️', tr('使用 {0}', [name]));
+  }
+}
+
+/** 用户 prompt 对应的活动。 */
+export function describePrompt(text: string): ActivityDescription {
+  return make('prompt', '📨', tr('新任务：“{0}”', [truncate(text, 30)]), text);
+}
+
+export function formatDuration(ms: number): string {
+  const s = Math.round(ms / 1000);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}min${s % 60 ? ` ${s % 60}s` : ''}`;
+  return `${Math.floor(m / 60)}h${m % 60 ? ` ${m % 60}min` : ''}`;
+}
+
+// ------------------------------------------------------------------ shell（等待命令）
+
+/** 后台 shell 结束的标记（Activity.tool）：世界会为此庆祝（或带有 `error` 时表示惋惜）。 */
+export const SHELL_DONE_TOOL = 'ShellDone';
+/** "Esperando o shell" 气泡的标记（Activity.tool），在状态为 'shell' 时合成。 */
+export const SHELL_WAIT_TOOL = 'ShellWait';
+
+/** 后台 shell 的结束方式。 */
+export type ShellOutcome = 'ok' | 'failed' | 'killed';
+
+/** 带工具标记的活动（可以直接转成带 `...desc` 的 `Activity`）。 */
+export type MarkedDescription = ActivityDescription & { tool: string; error?: boolean };
+
+/**
+ * agent 将要等待的 Bash/Monitor 的标签（≤ 46 个字符）和命令（≤ 300），均已脱敏。
+ * 标签是工具的 `description`；没有时用命令摘要（"Rodando testes"）。
+ */
+export function describeShellJob(name: string, rawInput: unknown): { label: string; command?: string; kind: 'shell' | 'monitor' } {
+  const input = (rawInput && typeof rawInput === 'object' ? rawInput : {}) as Record<string, unknown>;
+  const kind = name === 'Monitor' ? 'monitor' : 'shell';
+  const ws = input.ws && typeof input.ws === 'object' ? str((input.ws as Record<string, unknown>).url) : '';
+  const command = str(input.command).trim() || ws.trim();
+  const description = str(input.description).trim();
+  let label: string;
+  if (description) label = truncate(maskSecrets(description.slice(0, MAX_TEXT * 8)), MAX_TEXT);
+  else if (kind === 'monitor') label = ws ? tr('监听 {0}', [domainOf(ws)]) : tr('监控进程');
+  else label = command ? describeCommand(command).text : tr('终端命令');
+  const out: { label: string; command?: string; kind: 'shell' | 'monitor' } = { label, kind };
+  if (command) out.command = truncate(maskSecrets(command.slice(0, MAX_DETAIL * 4)), MAX_DETAIL);
+  return out;
+}
+
+/** "<前缀><标签><后缀>" 控制在 MAX_TEXT 以内：只截断标签（时长永不消失）。 */
+function fitLabel(prefix: string, label: string | undefined, suffix = ''): string {
+  if (!label) return `${prefix.replace(/:\s*$/, '')}${suffix}`;
+  const room = Math.max(8, MAX_TEXT - prefix.length - suffix.length);
+  return `${prefix}${truncate(label, room)}${suffix}`;
+}
+
+export const SPECIAL = {
+  think: (): ActivityDescription => make('think', '💭', tr('思考中…')),
+  respond: (text?: string): ActivityDescription => make('respond', '💬', tr('撰写回复'), text),
+  turnDone: (ms?: number): ActivityDescription => make('done', '✅', ms ? tr('用时 {0} 完成', [formatDuration(ms)]) : tr('已完成｜Concluiu')),
+  error: (tool?: string, detail?: string): ActivityDescription => make('error', '⚠️', tool ? tr('{0} 出错', [tool]) : tr('出错了'), detail),
+  interrupted: (): ActivityDescription => make('wait', '✋', tr('已被你中断')),
+  compact: (): ActivityDescription => make('compact', '🧹', tr('整理记忆（压缩上下文）')),
+  waiting: (reason?: string): ActivityDescription => make('wait', '✋', reason ? tr('需要你处理：{0}', [reason]) : tr('需要你处理')),
+  backgroundResult: (summary?: string): ActivityDescription => make('other', '📬', tr('收到后台结果'), summary),
+  apiRetry: (): ActivityDescription => make('wait', '🔁', tr('API 暂时异常，正在重试')),
+  rejected: (tool?: string): ActivityDescription => make('wait', '🚫', tool ? tr('你已拒绝：{0}', [tool]) : tr('你已拒绝此操作')),
+  cleared: (): ActivityDescription => make('compact', '🧽', tr('已开始新对话（/clear）')),
+  supervising: (): ActivityDescription => make('delegate', '👥', tr('关注子智能体状态')),
+  answered: (question?: string): ActivityDescription => make('ask', '💬', tr('已收到你的回答'), question),
+  /** 'shell' 状态的气泡："Esperando o shell: <标签>"（或 "Esperando 2 shells: ..."）。 */
+  waitingShell: (label?: string, n = 1, detail?: string): MarkedDescription => ({
+    ...make('wait', '⏳', fitLabel(n > 1 ? tr('等待 {0} 个命令：', [n]) : tr('等待命令：'), label), detail),
+    tool: SHELL_WAIT_TOOL,
+  }),
+  /**
+   * 后台 shell 的结束（标记 'ShellDone'）：成功为 "Shell terminou: <标签> (<时长>)"，
+   * 失败为 "Shell falhou: <标签>"，被杀为 "Shell interrompido: <标签>"（后两者带 `error`）。
+   */
+  shellDone: (label: string | undefined, outcome: ShellOutcome, ms?: number, detail?: string): MarkedDescription => {
+    if (outcome === 'failed') return { ...make('run', '❌', fitLabel(tr('命令失败：'), label), detail), tool: SHELL_DONE_TOOL, error: true };
+    if (outcome === 'killed') return { ...make('run', '🛑', fitLabel(tr('命令已中断：'), label), detail), tool: SHELL_DONE_TOOL, error: true };
+    const took = ms !== undefined && ms >= 1_000 ? ` (${formatDuration(ms)})` : '';
+    return { ...make('run', '✅', fitLabel(tr('命令已完成：'), label, took), detail), tool: SHELL_DONE_TOOL };
+  },
+} as const;
+
+/** 翻译 Claude Code 会话注册中的 `waitingFor`。 */
+export function describeWaitingFor(raw: string | undefined): string {
+  if (!raw) return tr('在终端回答｜responder no terminal');
+  const r = raw.toLowerCase();
+  if (r === 'input needed') return tr('回答问题');
+  if (r === 'worker request') return tr('批准执行智能体的请求');
+  if (r === 'sandbox request') return tr('批准沙箱访问');
+  if (r === 'dialog open') return tr('关闭已打开的对话框');
+  if (/permission|approve|allow/.test(r)) return tr('批准权限');
+  if (/trust/.test(r)) return tr('信任此文件夹');
+  return truncate(raw, 40);
+}

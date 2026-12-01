@@ -1,0 +1,14 @@
+OfficeCrew
+Copyright 2026 musenli
+
+This product includes software developed as Habblaud
+(https://github.com/marmottajr/habblaud):
+Copyright (c) 2026 Márcio Junior
+Licensed under the MIT License (see LICENSE).
+
+This product includes:
+  @xterm/xterm — Copyright (c) 2017-2019 The xterm.js authors;
+    Copyright (c) 2014-2016 SourceLair Private Company;
+    Copyright (c) 2012-2013 Christopher Jeffrey. MIT (licenses/MIT-xterm.txt)
+  @xterm/addon-fit — Copyright (c) 2019 The xterm.js authors. MIT (licenses/MIT-xterm-addon-fit.txt)
+  Pixelify Sans — Copyright 2021 The Pixelify Sans Project Authors. SIL OFL 1.1 (licenses/OFL-1.1-PixelifySans.txt)

@@ -1,0 +1,436 @@
+// 侧边栏：搜索、按账号过滤，以及房间 -> agent -> 子 agent 的列表。
+import type { AccountInfo, AgentInfo } from '../../../shared/types';
+import { roomTheme } from '../art';
+import type { UiComponent, UiContext } from './context';
+import { moveAgent, orderAgents } from './agentorder';
+import { moveRoom, orderRooms } from './roomorder';
+import { h, iconButton, KeyedList, setAttr, setHidden, setStyleVar, setText, setTitle } from './dom';
+import { plural, shortPath } from './format';
+import { ICONS } from './icons';
+import { groupRooms, type AgentNode, type RoomGroup } from './model';
+import { officeIsEmpty } from './overlays';
+import { createAgentRow, updateAgentRow } from './rows';
+import { createAccountChip, createProgress, updateAccountChip, updateProgress } from './widgets';
+import { tr } from '../../../shared/i18n';
+
+interface RoomRefs {
+  head: HTMLButtonElement;
+  name: HTMLElement;
+  count: HTMLElement;
+  path: HTMLElement;
+  accs: KeyedList<AccountInfo | string>;
+  tasks: HTMLElement;
+  tasksBar: HTMLElement;
+  tasksText: HTMLElement;
+  nodes: KeyedList<AgentNode>;
+}
+
+interface NodeRefs {
+  row: HTMLButtonElement;
+  /** agent 终端窗口的快捷键。 */
+  term: HTMLButtonElement;
+  /** 行 + 快捷键：可拖动以调整房间内 agent 的顺序。 */
+  head: HTMLElement;
+  subsWrap: HTMLElement;
+  subsCaption: HTMLElement;
+  subs: KeyedList<AgentInfo>;
+}
+
+export class Sidebar implements UiComponent {
+  readonly el: HTMLElement;
+  private input: HTMLInputElement;
+  private query = '';
+  private filters: HTMLElement;
+  private filterList: KeyedList<AccountInfo, HTMLButtonElement>;
+  private scroller: HTMLElement;
+  private rooms: KeyedList<RoomGroup>;
+  private roomRefs = new WeakMap<HTMLElement, RoomRefs>();
+  private nodeRefs = new WeakMap<HTMLElement, NodeRefs>();
+  /** 每个房间的 agent 按显示顺序（用于拖放）。 */
+  private shown = new Map<string, AgentNode[]>();
+  private dragging: { id: string; room: string } | null = null;
+  /** 正在拖动的房间（用于重排房间）以及当前显示的顺序。 */
+  private draggingRoom: string | null = null;
+  private shownRooms: string[] = [];
+  private empty: HTMLElement;
+  private emptyText: HTMLElement;
+  private clearBtn: HTMLButtonElement;
+  private lastSelKey = '';
+
+  constructor(private ctx: UiContext) {
+    this.input = h('input', {
+      class: 'ui-search__input',
+      type: 'search',
+      attrs: { placeholder: tr('搜索智能体、项目或账号'), 'aria-label': tr('搜索智能体、项目或账号'), autocomplete: 'off', spellcheck: 'false' },
+    });
+    this.input.addEventListener('input', () => {
+      this.query = this.input.value;
+      this.ctx.invalidate();
+    });
+    this.input.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        if (this.input.value) {
+          this.input.value = '';
+          this.query = '';
+          this.ctx.invalidate();
+        } else {
+          this.input.blur();
+        }
+      }
+    });
+    const searchIcon = h('span', { class: 'ui-search__icon', attrs: { 'aria-hidden': 'true' } });
+    searchIcon.innerHTML = ICONS.search;
+    const search = h('label', { class: 'ui-search' }, searchIcon, this.input, h('kbd', { class: 'ui-kbd', text: '/', title: tr('快捷键：/') }));
+
+    this.filters = h('div', { class: 'ui-acc-filters', role: 'group', attrs: { 'aria-label': tr('按账号筛选') } });
+    this.filterList = new KeyedList<AccountInfo, HTMLButtonElement>(this.filters, {
+      animate: false,
+      key: (a) => a.id,
+      create: (a) => {
+        const chip = createAccountChip('sm');
+        const b = h('button', { class: 'ui-acc-filter', type: 'button' }, chip, h('span', { class: 'ui-acc-filter__name' }));
+        b.addEventListener('click', () => this.toggleAccount(a.id));
+        return b;
+      },
+      update: (b, a) => {
+        const hidden = this.ctx.prefs.hiddenAccounts.includes(a.id);
+        updateAccountChip(b.firstElementChild as HTMLElement, a);
+        setText(b.lastElementChild!, a.name);
+        setAttr(b, 'aria-pressed', String(!hidden));
+        setTitle(b, hidden ? tr('在列表、动态和提醒中显示 {0}', [a.name]) : tr('在列表、动态和提醒中隐藏 {0}（办公室仍显示所有人）', [a.name]));
+        b.classList.toggle('is-off', hidden);
+      },
+    });
+
+    this.scroller = h('div', { class: 'ui-side__scroll' });
+    const list = h('div', { class: 'ui-rooms', role: 'list', attrs: { 'aria-label': tr('房间｜Salas') } });
+    this.scroller.append(list);
+    this.rooms = new KeyedList<RoomGroup>(list, {
+      key: (g) => g.room.id,
+      create: (g) => this.createRoom(g),
+      update: (el, g) => this.updateRoom(el, g),
+    });
+
+    this.emptyText = h('p');
+    this.clearBtn = h('button', {
+      class: 'ui-link-btn',
+      type: 'button',
+      text: tr('清除筛选'),
+      on: {
+        click: () => {
+          this.input.value = '';
+          this.query = '';
+          this.ctx.updatePrefs({ hiddenAccounts: [] });
+        },
+      },
+    });
+    this.empty = h('div', { class: 'ui-side__empty', hidden: true }, this.emptyText, this.clearBtn);
+    this.scroller.append(this.empty);
+
+    const close = iconButton(ICONS.close, tr('关闭侧栏'), () => ctx.togglePanel('sidebar', false), 'ui-side__close');
+    this.el = h(
+      'aside',
+      { class: 'ui-panel ui-sidebar', attrs: { 'aria-label': tr('房间与智能体'), id: 'ui-sidebar' } },
+      h('div', { class: 'ui-side__head' }, h('div', { class: 'ui-side__title' }, h('h2', { text: tr('办公室') }), close), search, this.filters),
+      this.scroller,
+    );
+  }
+
+  focusSearch(): void {
+    this.input.focus();
+    this.input.select();
+  }
+
+  render(): void {
+    const snap = this.ctx.store.snapshot;
+    const accounts = snap?.accounts ?? [];
+    const hidden = new Set(this.ctx.prefs.hiddenAccounts);
+    this.filterList.sync(accounts.length > 1 ? accounts : []);
+    setHidden(this.filters, accounts.length <= 1);
+
+    // 用户选择的房间顺序（拖动房间标题）。
+    const groups = orderRooms(
+      groupRooms(snap, {
+        query: this.query,
+        hiddenAccounts: hidden,
+        hiddenRooms: new Set(this.ctx.prefs.hiddenRooms),
+        hiddenAgents: new Set(this.ctx.prefs.hiddenAgents),
+      }),
+      (g) => g.room.id,
+    );
+    this.shownRooms = groups.map((g) => g.room.id);
+    this.rooms.sync(groups);
+
+    const filtering =
+      this.query.trim().length > 0 || hidden.size > 0 || this.ctx.prefs.hiddenRooms.length > 0 || this.ctx.prefs.hiddenAgents.length > 0;
+    const total = snap?.agents.length ?? 0;
+    // 空办公区且无过滤器：中央卡片已经说明；列表不再重复提示。
+    const showEmpty = groups.length === 0 && (filtering || !officeIsEmpty(this.ctx));
+    setHidden(this.empty, !showEmpty);
+    if (showEmpty) {
+      setText(
+        this.emptyText,
+        filtering && total > 0
+          ? this.query.trim()
+            ? tr('没有找到“{0}”相关智能体。', [this.query.trim()])
+            : tr('所选账号中没有智能体。')
+          : tr('当前没有打开的会话。'),
+      );
+      setHidden(this.clearBtn, !(filtering && total > 0));
+    }
+
+    // 选中项变化时（例如点击 canvas），把该项带入可见区域。
+    const sel = this.ctx.selection();
+    const selKey = sel ? `${sel.type}:${sel.id}` : '';
+    if (selKey !== this.lastSelKey) {
+      this.lastSelKey = selKey;
+      if (sel) {
+        const target =
+          sel.type === 'agent'
+            ? this.el.querySelector<HTMLElement>(`.ui-agent[data-id="${CSS.escape(sel.id)}"]`)
+            : this.el.querySelector<HTMLElement>(`.ui-room[data-key="${CSS.escape(sel.id)}"] .ui-room__head`);
+        target?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      }
+    }
+  }
+
+  private toggleAccount(id: string): void {
+    const set = new Set(this.ctx.prefs.hiddenAccounts);
+    if (set.has(id)) set.delete(id);
+    else set.add(id);
+    this.ctx.updatePrefs({ hiddenAccounts: [...set] });
+  }
+
+  // ---------------------------------------------------------------- 房间
+
+  private createRoom(g: RoomGroup): HTMLElement {
+    const name = h('span', { class: 'ui-room__name' });
+    const count = h('span', { class: 'ui-room__count' });
+    const accsEl = h('span', { class: 'ui-room__accs' });
+    const path = h('span', { class: 'ui-room__path' });
+    const tasksBar = createProgress(tr('房间任务进度'));
+    const tasksText = h('span', { class: 'ui-room__tasks-text' });
+    const tasks = h('span', { class: 'ui-room__tasks' }, tasksBar, tasksText);
+    const swatch = h('span', { class: 'ui-room__swatch', attrs: { 'aria-hidden': 'true' } });
+    const head = h(
+      'button',
+      { class: 'ui-room__head', type: 'button' },
+      swatch,
+      h('span', { class: 'ui-room__line' }, name, count, accsEl),
+      path,
+      tasks,
+    );
+    head.addEventListener('click', () => this.ctx.select({ type: 'room', id: g.room.id }, { focus: true }));
+    this.wireRoomDrag(head, g.room.id);
+    // 右键：重命名房间（ui/roomrename.ts）。
+    head.addEventListener('contextmenu', (e) => {
+      if (!this.ctx.renameRoom) return;
+      e.preventDefault();
+      const r = head.getBoundingClientRect();
+      this.ctx.renameRoom(g.room.id, { x: r.left + 12, y: r.bottom + 4 });
+    });
+    try {
+      setStyleVar(head, '--room', roomTheme(g.room.seed).accent);
+    } catch {
+      // 没有主题：保留 CSS 的默认颜色。
+    }
+    const agentsEl = h('ul', { class: 'ui-nodes' });
+    const section = h('section', { class: 'ui-room', role: 'listitem' }, head, agentsEl);
+    const accs = new KeyedList<AccountInfo | string>(accsEl, {
+      animate: false,
+      key: (a) => (typeof a === 'string' ? a : a.id),
+      create: () => createAccountChip('sm'),
+      update: (chip, a) => (typeof a === 'string' ? updateAccountChip(chip, undefined, a) : updateAccountChip(chip, a)),
+    });
+    const nodes = new KeyedList<AgentNode>(agentsEl, {
+      key: (n) => n.agent.id,
+      create: (n) => this.createNode(n),
+      update: (el, n) => this.updateNode(el, n),
+    });
+    this.roomRefs.set(section, { head, name, count, path, accs, tasks, tasksBar, tasksText, nodes });
+    return section;
+  }
+
+  private updateRoom(section: HTMLElement, g: RoomGroup): void {
+    const r = this.roomRefs.get(section)!;
+    const sel = this.ctx.selection();
+    setText(r.name, g.room.name);
+    const present = g.agents.filter((a) => a.status !== 'offline').length;
+    setText(r.count, String(present));
+    setTitle(r.count, plural(present, tr('智能体｜agente'), tr('个智能体')));
+    setText(r.path, shortPath(g.room.path));
+    setTitle(r.head, tr(`{0}
+点击查看房间`, [g.room.path]));
+    setAttr(r.head, 'aria-label', tr('房间 {0}，{1}', [g.room.name, plural(present, tr('智能体｜agente'), tr('个智能体'))]));
+    r.accs.sync(g.accounts.map((id) => this.ctx.account(id) ?? id));
+    const selected = sel?.type === 'room' && sel.id === g.room.id;
+    r.head.classList.toggle('is-selected', selected);
+    setAttr(r.head, 'aria-current', selected ? 'true' : null);
+    section.classList.toggle('is-empty', present === 0);
+
+    const t = g.tasks;
+    setHidden(r.tasks, t.total === 0);
+    if (t.total > 0) {
+      updateProgress(r.tasksBar, t.completed, t.total, t.inProgress);
+      setText(r.tasksText, tr('{0}/{1} 项任务', [t.completed, t.total]));
+    }
+    // 用户选择的顺序（拖动行），保存在浏览器中。
+    const ordered = orderAgents(g.room.id, g.nodes, (n) => n.agent.sessionId);
+    this.shown.set(g.room.id, ordered);
+    r.nodes.sync(ordered);
+  }
+
+  /** 拖动房间标题可重排列表中的房间。 */
+  private wireRoomDrag(head: HTMLElement, roomId: string): void {
+    head.draggable = true;
+    const after = (e: DragEvent) => {
+      const rect = head.getBoundingClientRect();
+      return e.clientY > rect.top + rect.height / 2;
+    };
+    const clear = () => {
+      for (const el of this.el.querySelectorAll('.ui-room__head.is-drop-before, .ui-room__head.is-drop-after')) el.classList.remove('is-drop-before', 'is-drop-after');
+    };
+    head.addEventListener('dragstart', (e) => {
+      this.draggingRoom = roomId;
+      head.classList.add('is-dragging');
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', roomId);
+      }
+    });
+    head.addEventListener('dragend', () => {
+      this.draggingRoom = null;
+      head.classList.remove('is-dragging');
+      clear();
+    });
+    head.addEventListener('dragover', (e) => {
+      const from = this.draggingRoom;
+      if (!from || from === roomId) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+      clear();
+      head.classList.add(after(e) ? 'is-drop-after' : 'is-drop-before');
+    });
+    head.addEventListener('dragleave', () => head.classList.remove('is-drop-before', 'is-drop-after'));
+    head.addEventListener('drop', (e) => {
+      const from = this.draggingRoom;
+      clear();
+      if (!from || from === roomId) return;
+      e.preventDefault();
+      if (moveRoom(this.shownRooms, from, roomId, after(e))) this.ctx.invalidate();
+    });
+  }
+
+  /** 拖动主 agent 的行可重排同一房间内的 agent。 */
+  private wireDrag(head: HTMLElement): void {
+    head.draggable = true;
+    const id = () => head.dataset.id ?? '';
+    const room = () => head.dataset.room ?? '';
+    const after = (e: DragEvent) => {
+      const rect = head.getBoundingClientRect();
+      return e.clientY > rect.top + rect.height / 2;
+    };
+    const clear = () => {
+      for (const el of this.el.querySelectorAll('.ui-node__head.is-drop-before, .ui-node__head.is-drop-after')) el.classList.remove('is-drop-before', 'is-drop-after');
+    };
+    head.addEventListener('dragstart', (e) => {
+      this.dragging = { id: id(), room: room() };
+      head.classList.add('is-dragging');
+      if (e.dataTransfer) {
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', id());
+      }
+    });
+    head.addEventListener('dragend', () => {
+      this.dragging = null;
+      head.classList.remove('is-dragging');
+      clear();
+    });
+    head.addEventListener('dragover', (e) => {
+      const d = this.dragging;
+      if (!d || d.room !== room() || d.id === id()) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+      clear();
+      head.classList.add(after(e) ? 'is-drop-after' : 'is-drop-before');
+    });
+    head.addEventListener('dragleave', () => head.classList.remove('is-drop-before', 'is-drop-after'));
+    head.addEventListener('drop', (e) => {
+      const d = this.dragging;
+      clear();
+      if (!d || d.room !== room() || d.id === id()) return;
+      e.preventDefault();
+      const shown = this.shown.get(d.room) ?? [];
+      if (moveAgent(d.room, shown, (n) => n.agent.id, (n) => n.agent.sessionId, d.id, id(), after(e))) this.ctx.invalidate();
+    });
+  }
+
+  // ---------------------------------------------------------------- agent
+
+  private createNode(n: AgentNode): HTMLElement {
+    const row = createAgentRow(n.agent, (id) => this.pick(id));
+    const subsCaption = h('span', { class: 'ui-subs__caption' });
+    const subsList = h('ul', { class: 'ui-subs__list' });
+    const subsWrap = h('div', { class: 'ui-subs', hidden: true }, subsCaption, subsList);
+    // 行的兄弟按钮（不在行内：按钮里不能再放按钮），覆盖右侧的状态：鼠标悬停（或聚焦）时
+    // 出现，且 agent 的终端保持打开时一直点亮。
+    const term = h('button', { class: 'ui-node__term', type: 'button' });
+    term.innerHTML = ICONS.terminal;
+    term.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const id = row.dataset.id;
+      if (id) this.ctx.terminals?.toggle(id, term);
+    });
+    const head = h('div', { class: 'ui-node__head' }, row, term);
+    this.wireDrag(head);
+    const li = h('li', { class: 'ui-node' }, head, subsWrap);
+    const subs = new KeyedList<AgentInfo>(subsList, {
+      key: (a) => a.id,
+      create: (a) => h('li', { class: 'ui-subs__item' }, createAgentRow(a, (id) => this.pick(id), 'sm')),
+      update: (li2, a) => this.updateRow(li2.firstElementChild as HTMLElement, a),
+    });
+    this.nodeRefs.set(li, { row, head, term, subsWrap, subsCaption, subs });
+    return li;
+  }
+
+  private updateNode(li: HTMLElement, n: AgentNode): void {
+    const r = this.nodeRefs.get(li)!;
+    this.updateRow(r.row, n.agent);
+    r.head.dataset.id = n.agent.id;
+    r.head.dataset.room = n.agent.roomId;
+    const router = this.ctx.terminals;
+    const a = n.agent;
+    const canTerm = !!router?.available && a.status !== 'offline';
+    setHidden(r.term, !canTerm);
+    if (canTerm && router) {
+      const open = router.openAgentId === a.id;
+      const live = router.interactive(a.id);
+      r.term.classList.toggle('is-on', open);
+      r.term.classList.toggle('is-live', live);
+      const what = live ? tr('交互式') : tr('实时');
+      setTitle(r.term, open ? tr('关闭终端｜Fechar o terminal') : tr('打开 {0} 的终端（{1}）', [a.name, what]));
+      setAttr(r.term, 'aria-label', open ? tr('关闭 {0} 的终端', [a.name]) : tr('打开 {0} 的终端', [a.name]));
+    }
+    const has = n.subTotal > 0;
+    setHidden(r.subsWrap, !has);
+    if (has) {
+      const shown = n.subs.length;
+      setText(r.subsCaption, shown === n.subTotal ? plural(n.subTotal, tr('个子智能体'), tr('个子智能体｜subagentes')) : `${shown} de ${plural(n.subTotal, tr('个子智能体'), tr('个子智能体｜subagentes'))}`);
+    }
+    r.subs.sync(n.subs);
+  }
+
+  private updateRow(row: HTMLElement, a: AgentInfo): void {
+    const sel = this.ctx.selection();
+    updateAgentRow(row, a, this.ctx.account(a.account), sel?.type === 'agent' && sel.id === a.id, this.ctx.now(), this.ctx.store.snapshot?.agents);
+  }
+
+  private pick(id: string): void {
+    this.ctx.select({ type: 'agent', id }, { focus: true });
+    // 已有终端打开时，点击另一个 agent 会把终端切到它那里。
+    const t = this.ctx.terminals;
+    if (t && t.openAgentId !== null && t.openAgentId !== id && this.ctx.agent(id)) t.open(id);
+    if (this.ctx.isNarrow()) this.ctx.togglePanel('sidebar', false);
+  }
+}

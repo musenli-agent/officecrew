@@ -1,0 +1,33 @@
+node_modules/
+dist/
+release/
+.DS_Store
+*.log
+.env
+docker-compose.override.yml
+scripts/assets/.cache/
+
+# Claude Code 的本地配置与生成缓存
+.claude/
+
+/.trae/
+
+# 本地项目文档，不对外发布
+docs/world/server-design.zh-CN.md
+
+# 素材生成器的缓存（Python）
+__pycache__/
+
+# 本地备份与临时文件（不提交）
+.cache*/
+*.bak
+*.orig
+*~
+*.tmp
+*-backup/
+*-backup.png
+backup/
+backups/
+
+# 本地工作记录（不提交）
+.workbuddy/

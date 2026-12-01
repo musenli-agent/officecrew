@@ -1,0 +1,124 @@
+{
+  "name": "officecrew",
+  "version": "1.0.0",
+  "private": true,
+  "description": "动画虚拟办公室，实时展示你的 Claude Code 代理正在做什么。",
+  "license": "Apache-2.0",
+  "author": {
+    "name": "musenli",
+    "url": "https://github.com/musenli-agent"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/musenli-agent/officecrew.git"
+  },
+  "homepage": "https://github.com/musenli-agent/officecrew#readme",
+  "desktopName": "officecrew",
+  "type": "module",
+  "main": "electron/main.cjs",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "dev": "tsx watch --clear-screen=false --exclude './client/**' server/index.ts --dev",
+    "dev:client": "vite --config vite.config.ts",
+    "demo": "OFFICECREW_DEMO=1 npm run dev",
+    "demo:timeline": "tsx scripts/demo-timeline.ts",
+    "shots:world": "node scripts/world-shots.mjs",
+    "build": "npm run build:client && npm run build:server",
+    "build:client": "vite build --config vite.config.ts",
+    "build:server": "node scripts/build-server.mjs",
+    "start": "node dist/server/index.js",
+    "electron:dev": "npm run build && electron .",
+    "electron:package": "node scripts/electron-runtime-package.mjs && npm run build && npm run electron:package:mac && npm run electron:package:win && npm run electron:package:linux",
+    "electron:package:mac": "electron-builder --mac --arm64 --config.directories.output=release/mac",
+    "electron:package:win": "electron-builder --win --x64 --config.directories.output=release/win",
+    "electron:package:linux": "electron-builder --linux --x64 --config.directories.output=release/linux",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p server/tsconfig.json",
+    "test": "vitest run",
+    "i18n:check": "tsx scripts/i18n-check.ts",
+    "docker:up": "tsx scripts/docker-up.ts",
+    "docker:down": "tsx scripts/docker-up.ts --down",
+    "docker:logs": "docker compose logs -f officecrew",
+    "usage:install": "tsx scripts/statusline-install.ts install",
+    "usage:uninstall": "tsx scripts/statusline-install.ts uninstall",
+    "usage:status": "tsx scripts/statusline-install.ts status",
+    "hooks:install": "tsx scripts/hooks-install.ts install",
+    "hooks:uninstall": "tsx scripts/hooks-install.ts uninstall",
+    "hooks:status": "tsx scripts/hooks-install.ts status",
+    "mod:install": "tsx scripts/mod-install.ts install",
+    "mod:uninstall": "tsx scripts/mod-install.ts uninstall",
+    "mod:status": "tsx scripts/mod-install.ts status",
+    "codex:install": "tsx scripts/codex-install.ts install",
+    "codex:uninstall": "tsx scripts/codex-install.ts uninstall",
+    "codex:status": "tsx scripts/codex-install.ts status",
+    "codex:bridge": "tsx scripts/codex-bridge.ts",
+    "remote:setup": "tsx scripts/remote-setup.ts",
+    "remote:mdns": "tsx scripts/remote-mdns.ts",
+    "release": "tsx scripts/release.ts"
+  },
+  "devDependencies": {
+    "@fontsource/pixelify-sans": "^5.3.0",
+    "@types/node": "^22.20.5",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0",
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.28.2",
+    "playwright-core": "^1.64.0",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vite": "^8.3.4",
+    "vitest": "^5.0.3"
+  },
+  "optionalDependencies": {
+    "@xterm/addon-serialize": "^0.14.0",
+    "@xterm/headless": "^6.0.0",
+    "node-pty": "^1.1.0"
+  },
+  "build": {
+    "appId": "com.officecrew.desktop",
+    "productName": "OfficeCrew",
+    "copyright": "Copyright © 2026 musenli",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "electron/**",
+      "!node_modules/**"
+    ],
+    "extraResources": [
+      { "from": "dist", "to": "officecrew/dist" },
+      { "from": "electron/runtime-package.json", "to": "officecrew/package.json" }
+    ],
+    "npmRebuild": false,
+    "mac": {
+      "target": ["dmg", "zip"],
+      "category": "public.app-category.developer-tools",
+      "icon": "electron/icon.icns"
+    },
+    "win": {
+      "target": ["nsis"],
+      "icon": "electron/icon.icns",
+      "artifactName": "${productName}-${version}-${arch}-setup.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "allowElevation": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "runAfterFinish": true,
+      "shortcutName": "OfficeCrew",
+      "installerLanguages": ["zh_CN", "en_US"]
+    },
+    "linux": {
+      "target": ["AppImage"],
+      "category": "Development",
+      "icon": "electron/icon.icns",
+      "syncDesktopName": true,
+      "artifactName": "${productName}-${version}-${arch}.${ext}"
+    }
+  }
+}

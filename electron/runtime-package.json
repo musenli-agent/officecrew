@@ -1,0 +1,9 @@
+{
+  "name": "officecrew",
+  "version": "1.0.0",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/musenli-agent/officecrew.git"
+  }
+}

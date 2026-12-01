@@ -1,0 +1,137 @@
+// 为办公室读取交付物的文件。在 Node 模式中服务器自己读；在 Docker 中，位于挂载目录内的
+// （账号目录，例如 projects/ 中的截图）在这里读，其余的由主机辅助程序取回：
+// POST /api/host/files/poll 交付请求的路径，/api/host/files/ack 返回内容（base64）。每次读取都
+// 经过 checkFile（deliveries/files.ts），这里和辅助程序中都是。读取过的文件放在一个小型内存缓存中。
+import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { tr } from '../../shared/i18n';
+import { HostWait, pollWithWait } from '../host-wait';
+import { checkFile, DELIVERY_FILE_MAX_BYTES } from './files';
+
+export const HOST_PRESENCE_MS = 10_000;
+export const WAIT_MS = 20_000;
+const CACHE_MAX_BYTES = 80 * 1024 * 1024;
+const MAX_PENDING = 16;
+
+export type FetchResult = { data: Buffer } | { error: string; status: number };
+
+interface Pending {
+  id: string;
+  path: string;
+  sent: boolean;
+  at: number;
+  done: (r: FetchResult) => void;
+}
+
+export interface FileFetcherOptions {
+  /** Node 模式：直接从磁盘读取。 */
+  direct?: boolean;
+  /** Docker：宿主路径在容器内的位置，前提是目录已挂载（undefined = 未挂载）。 */
+  mapHostPath?: (path: string) => string | undefined;
+  read?: (path: string) => Buffer;
+  check?: typeof checkFile;
+  now?: () => number;
+}
+
+export class FileFetcher {
+  private readonly cache = new Map<string, Buffer>();
+  private cacheBytes = 0;
+  private readonly pending = new Map<string, Pending>();
+  private readonly host: HostWait;
+  private readonly now: () => number;
+
+  constructor(private readonly opts: FileFetcherOptions = {}) {
+    this.now = opts.now ?? Date.now;
+    this.host = new HostWait(HOST_PRESENCE_MS, this.now);
+  }
+
+  hostAvailable(): boolean {
+    return this.host.present();
+  }
+
+  async get(path: string): Promise<FetchResult> {
+    const hit = this.cache.get(path);
+    if (hit) {
+      this.cache.delete(path);
+      this.cache.set(path, hit);
+      return { data: hit };
+    }
+    const local = this.opts.direct ? path : this.opts.mapHostPath?.(path);
+    if (local) {
+      const r = this.readLocal(local);
+      if ('data' in r || this.opts.direct) return r;
+    }
+    if (this.opts.direct) return { error: tr('未找到文件'), status: 404 };
+    if (!this.hostAvailable()) return { error: tr('电脑辅助程序（npm run codex:bridge）未运行'), status: 503 };
+    if (this.pending.size >= MAX_PENDING) return { error: tr('正在获取的文件过多，请重试'), status: 429 };
+    const r = await new Promise<FetchResult>((done) => {
+      const p: Pending = { id: randomUUID(), path, sent: false, at: this.now(), done };
+      this.pending.set(p.id, p);
+      this.host.wake();
+      setTimeout(() => {
+        if (this.pending.delete(p.id)) done({ error: tr('电脑响应超时'), status: 504 });
+      }, WAIT_MS).unref?.();
+    });
+    if ('data' in r) this.remember(path, r.data);
+    return r;
+  }
+
+  /** 辅助程序的一轮：标记在场并交付请求的路径。 */
+  poll(): Array<{ id: string; path: string }> {
+    this.host.seen();
+    const out: Array<{ id: string; path: string }> = [];
+    for (const p of this.pending.values()) {
+      if (p.sent) continue;
+      p.sent = true;
+      out.push({ id: p.id, path: p.path });
+    }
+    return out;
+  }
+
+  /** 带等待的一轮（?wait=1）：没有请求时一直等到有请求到来或 `ms` 过去。 */
+  pollWait(ms: number, signal?: AbortSignal): Promise<Array<{ id: string; path: string }>> {
+    return pollWithWait(this.host, () => this.poll(), ms, signal);
+  }
+
+  ack(raw: unknown): void {
+    this.host.seen();
+    const list = raw && typeof raw === 'object' && Array.isArray((raw as { results?: unknown }).results) ? (raw as { results: unknown[] }).results : [];
+    for (const r of list) {
+      const x = r && typeof r === 'object' ? (r as Record<string, unknown>) : {};
+      const p = typeof x.id === 'string' ? this.pending.get(x.id) : undefined;
+      if (!p) continue;
+      this.pending.delete(p.id);
+      if (x.ok === true && typeof x.data === 'string' && /^[A-Za-z0-9+/]*={0,2}$/.test(x.data)) {
+        const data = Buffer.from(x.data, 'base64');
+        if (data.length <= DELIVERY_FILE_MAX_BYTES) {
+          p.done({ data });
+          continue;
+        }
+      }
+      p.done({ error: typeof x.error === 'string' && x.error ? x.error.slice(0, 200) : tr('电脑无法读取文件'), status: 404 });
+    }
+  }
+
+  private readLocal(path: string): FetchResult {
+    const c = (this.opts.check ?? checkFile)(path);
+    if ('error' in c) return { error: c.error, status: c.error === tr('未找到文件') ? 404 : 403 };
+    try {
+      const data = (this.opts.read ?? readFileSync)(c.path);
+      this.remember(path, data);
+      return { data };
+    } catch {
+      return { error: tr('文件无法读取'), status: 404 };
+    }
+  }
+
+  private remember(path: string, data: Buffer): void {
+    if (data.length > CACHE_MAX_BYTES / 4) return;
+    this.cache.set(path, data);
+    this.cacheBytes += data.length;
+    for (const [k, v] of this.cache) {
+      if (this.cacheBytes <= CACHE_MAX_BYTES) break;
+      this.cache.delete(k);
+      this.cacheBytes -= v.length;
+    }
+  }
+}

@@ -1,0 +1,82 @@
+// 顶栏版本号旁的 OfficeCrew World 小徽章：大楼亮着时显示「🏙️ 在世界里」，暂停时「⏸ 已暂停」，
+// 连接断开时「重连中…」，世界服务器停掉大楼时「⚠️ 已停止」。仅在
+// `meta.world.building` 存在时显示（账号已通过；不在世界里则什么都不显示），且远程端口下的手机上从不显示（worldChipState）。
+// 单击打开 OfficeCrew World 窗口，里面有「你的大楼」卡片、暂停开关和停止原因。
+// 有人在参观大楼时，旁边显示「👀 N」；每次连接的第一个访客还会弹出
+//「有人进入了你的大楼」提示（可在 OfficeCrew World 窗口中关闭）。
+// 阶段 5：大楼亮着时显示「❤️ 今天 3」，即大楼今天收到的赞，有新赞时跳动。
+import type { Notice } from '../../../../shared/types';
+import { tr } from '../../../../shared/i18n';
+import type { WorldSource } from '../../net/world';
+import type { UiComponent, UiContext } from '../context';
+import { h, prefersReducedMotion, setAttr, setHidden, setText, setTitle, setVariant } from '../dom';
+import { worldGate } from './settings-world';
+import { likesTodayChip } from './away-summary';
+import { agentsText, floorsText, nextVisitorAlert, VISITOR_ALERT_START, visitorsText, worldChipState, type WorldChipState } from './world-model';
+
+const ICON: Record<WorldChipState, string> = { live: '🏙️', paused: '⏸', reconnecting: '🏙️', stopped: '⚠️' };
+
+export class WorldChip implements UiComponent {
+  readonly el: HTMLButtonElement;
+  private readonly icon: HTMLElement;
+  private readonly text: HTMLElement;
+  private readonly visitors: HTMLElement;
+  private alert = VISITOR_ALERT_START;
+  private alertSeq = 0;
+  private readonly likes: HTMLElement;
+  private lastLikes: number | null = null;
+
+  constructor(
+    private readonly ctx: UiContext,
+    private readonly src: WorldSource,
+    open: () => void,
+    /** 「有人进入了你的大楼」的提示（界面 toast）。 */
+    private readonly notify?: (n: Notice) => void,
+  ) {
+    this.icon = h('span', { class: 'ui-world-chip__icon', attrs: { 'aria-hidden': 'true' } });
+    this.text = h('span', { class: 'ui-world-chip__text' });
+    this.visitors = h('span', { class: 'ui-world-chip__visitors', hidden: true });
+    this.likes = h('span', { class: 'ui-world-chip__likes', hidden: true });
+    this.el = h('button', { class: 'ui-world-chip', type: 'button', hidden: true, attrs: { 'aria-haspopup': 'dialog' }, on: { click: open } }, this.icon, this.text, this.visitors, this.likes);
+  }
+
+  render(): void {
+    const meta = this.src.meta();
+    const state = worldChipState(meta, worldGate(this.ctx, this.src));
+    // 大楼里的访客：每次连接的第一个访客的提示（不在世界里或没有账号时不计数）
+    const count = state ? meta?.building?.visitors : undefined;
+    const next = nextVisitorAlert(this.alert, count, this.ctx.prefs.worldVisitNotify);
+    this.alert = next.state;
+    if (next.notify) this.notify?.({ id: `world-visit-${++this.alertSeq}`, level: 'info', text: `👀 ${tr('有人进入了你在 OfficeCrew World 中的建筑。')}`, at: Date.now() });
+    setHidden(this.el, !state);
+    setHidden(this.visitors, !count);
+    setText(this.visitors, count ? `👀 ${count}` : '');
+    if (!state) return;
+    const b = meta?.building;
+    setVariant(this.el, 'is-', state);
+    setText(this.icon, ICON[state]);
+    const texts: Record<WorldChipState, [text: string, title: string]> = {
+      live: [tr('在世界中'), tr('你的建筑在 OfficeCrew World 中已亮灯：{0} 和 {1}。点击打开 OfficeCrew World。', [floorsText(b?.floors ?? 0), agentsText(b?.agents ?? 0)])],
+      paused: [tr('已暂停｜pausado'), tr('已暂停：建筑熄灯，但你仍可在城中漫步。办公室数据不会离开此电脑，点击恢复。')],
+      reconnecting: [tr('正在重新连接…'), tr('当前无法连接 OfficeCrew World，OfficeCrew 会自动重试。点击查看建筑。')],
+      stopped: [tr('已停止'), tr('你的建筑已停止向 OfficeCrew World 上传，点击查看原因。')],
+    };
+    const [text, base] = texts[state];
+    const title = count ? `${base} ${visitorsText(count)}.` : base;
+    setText(this.text, text);
+    const likes = likesTodayChip(state, b?.likesToday);
+    setHidden(this.likes, !likes);
+    setText(this.likes, likes?.text ?? '');
+    const full = likes ? `${title} ${likes.title}` : title;
+    setTitle(this.el, full);
+    setAttr(this.el, 'aria-label', full);
+    // 有新赞：心形跳动
+    const n = b?.likesToday ?? 0;
+    if (likes && this.lastLikes !== null && n > this.lastLikes && !prefersReducedMotion()) {
+      this.likes.classList.remove('is-bump');
+      void this.likes.offsetWidth;
+      this.likes.classList.add('is-bump');
+    }
+    this.lastLikes = n;
+  }
+}

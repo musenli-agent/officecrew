@@ -1,0 +1,517 @@
+// 浏览器中的办公室状态：通过 SSE 接收服务器的快照/feed/通知
+// （URL 带 ?mock=1 时来自本地模拟器）并通知订阅者。
+// 备用源（时间回溯，ui/timelapse.ts）：pushReplay() 发布重建的快照，
+// 底层 SSE 保持连接，实时快照被保存直到 stopReplay()。
+// 同时负责重连：当浏览器放弃该 stream（HTTP 错误后 EventSource 关闭，
+// 例如代理后面的服务器重启）时，以递增的等待时间重试。
+import type { AppearanceParts } from '../../../shared/appearance';
+import type { Activity, AgentDetail, AgentInfo, FeedItem, Notice, OfficeSnapshot, OutboxMessage, PermissionDecision, PermissionRequestInfo, RoomInfo } from '../../../shared/types';
+import { DemoSimulator } from '../../../shared/demo/simulator';
+import { tr } from '../../../shared/i18n';
+
+export type ConnectionState = 'connecting' | 'open' | 'closed' | 'mock';
+
+export interface StoreEvents {
+  snapshot: OfficeSnapshot;
+  feed: FeedItem[];
+  notice: Notice;
+  connection: ConnectionState;
+  /** 服务器正在提供另一个客户端 build：本页面已过期。只发出一次。 */
+  update: { build: string; current: string };
+}
+
+/**
+  * 本页面的 build：主 bundle 名称（例如 "main-BFqheOCa"），取自本模块自身的 URL。
+  * 在 dev 模式（源码由 Vite 提供）下没有 bundle，结果为 undefined。
+  */
+export function pageBuild(moduleUrl: string = import.meta.url): string | undefined {
+  try {
+    return /\/bundle\/(main-[\w-]+)\.js$/.exec(new URL(moduleUrl).pathname)?.[1];
+  } catch {
+    return undefined;
+  }
+}
+
+type Listener<K extends keyof StoreEvents> = (value: StoreEvents[K]) => void;
+
+/** store 使用的最小 EventSource 能力（便于在测试中注入假实现）。 */
+export interface EventSourceLike {
+  readonly readyState: number;
+  addEventListener(type: string, listener: (ev: Event) => void): void;
+  close(): void;
+}
+
+export interface StoreOptions {
+  mock?: boolean;
+  /** mock 模式的参数（默认：页面的 query string）。 */
+  search?: string;
+  /** stream 的工厂（默认：`new EventSource(url)`）。 */
+  eventSource?: (url: string) => EventSourceLike;
+}
+
+const FEED_LIMIT = 200;
+/** EventSource.CLOSED（字面常量：测试所用的 Node 环境中没有 EventSource）。 */
+const ES_CLOSED = 2;
+/** 重连尝试之间的等待：2 s、4 s、8 s……最长 30 s。 */
+export const RECONNECT_BASE_MS = 2_000;
+export const RECONNECT_MAX_MS = 30_000;
+
+export function reconnectDelay(attempt: number): number {
+  return Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * 2 ** Math.max(0, attempt));
+}
+
+/**
+  * 从 query string 读取模拟器选项（?speed=2&sessions=6）。`sessions=0` 有效：空办公室。
+  * 用于截图：`seed=N` 重复同一个办公室，`noquota=1` 让 Codex 的额度“用尽”。
+  */
+export function mockOptionsFrom(search: string): { speed: number; sessions: number; seed?: number; codexNoQuota?: boolean } {
+  const params = new URLSearchParams(search);
+  const num = (name: string): number | null => {
+    const raw = params.get(name);
+    if (raw === null || raw.trim() === '') return null;
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : null;
+  };
+  const speed = num('speed');
+  const sessions = num('sessions');
+  const seed = num('seed');
+  return {
+    speed: speed !== null && speed > 0 ? Math.min(speed, 50) : 1,
+    sessions: sessions !== null && sessions >= 0 ? Math.min(Math.floor(sessions), 40) : 4,
+    ...(seed !== null && seed >= 0 ? { seed: Math.floor(seed) } : {}),
+    ...(params.get('noquota') === '1' ? { codexNoQuota: true } : {}),
+  };
+}
+
+export class OfficeStore {
+  snapshot: OfficeSnapshot | null = null;
+  /** 全局 feed，从最早到最新。 */
+  feed: FeedItem[] = [];
+  connection: ConnectionState = 'connecting';
+  readonly mock: boolean;
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  private listeners = new Map<keyof StoreEvents, Set<(value: any) => void>>();
+  private agentIndex = new Map<string, AgentInfo>();
+  private roomIndex = new Map<string, RoomInfo>();
+  private source: EventSourceLike | null = null;
+  private mockTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly search: string;
+  private readonly openStream: (url: string) => EventSourceLike;
+  /** 重连：连续失败的次数以及下次尝试的定时器。 */
+  private attempts = 0;
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  private retryAt: number | null = null;
+  /** 被主动断开（disconnect()）：不会自行重连。 */
+  private stopped = true;
+  private readonly onOnline = () => {
+    if (!this.stopped && this.connection === 'closed') this.reconnectNow();
+  };
+  /** 时间回溯开启：`snapshot` 是重建的那个；最新实时快照留在 `live` 中（含到达时间）。 */
+  private replay = false;
+  private live: { snap: OfficeSnapshot; at: number } | null = null;
+
+  constructor(opts: StoreOptions = {}) {
+    this.mock = !!opts.mock;
+    this.search = opts.search ?? (typeof location !== 'undefined' ? location.search : '');
+    this.openStream = opts.eventSource ?? ((url) => new EventSource(url));
+  }
+
+  on<K extends keyof StoreEvents>(event: K, cb: Listener<K>): () => void {
+    let set = this.listeners.get(event);
+    if (!set) this.listeners.set(event, (set = new Set()));
+    set.add(cb);
+    return () => void set.delete(cb);
+  }
+
+  connect(): void {
+    if (!this.stopped) return;
+    this.stopped = false;
+    if (this.mock) return this.startMock();
+    this.startSSE();
+  }
+
+  disconnect(): void {
+    this.stopped = true;
+    if (typeof removeEventListener === 'function') removeEventListener('online', this.onOnline);
+    this.clearRetry();
+    this.closeSource();
+    if (this.mockTimer) clearInterval(this.mockTimer);
+    this.mockTimer = null;
+  }
+
+  /** 立即重连（“立即重试”按钮），不必等下一个间隔。 */
+  reconnectNow(): void {
+    if (this.mock) return;
+    this.clearRetry();
+    this.closeSource();
+    this.stopped = false;
+    this.startSSE();
+  }
+
+  /** 下一次自动重连的时间（epoch ms），或 null。 */
+  get nextRetryAt(): number | null {
+    return this.retryAt;
+  }
+
+  agent(id: string): AgentInfo | undefined {
+    return this.agentIndex.get(id);
+  }
+
+  room(id: string): RoomInfo | undefined {
+    return this.roomIndex.get(id);
+  }
+
+  agentsInRoom(roomId: string): AgentInfo[] {
+    return (this.snapshot?.agents ?? []).filter((a) => a.roomId === roomId);
+  }
+
+  /** 某个 agent 的长历史（服务器）。mock 模式和时间回溯下返回 `recent`。 */
+  async agentHistory(id: string): Promise<Activity[]> {
+    if (this.mock || this.replay) return this.agent(id)?.recent ?? [];
+    const res = await fetch(`/api/agents/${encodeURIComponent(id)}`);
+    if (!res.ok) return this.agent(id)?.recent ?? [];
+    const detail = (await res.json()) as AgentDetail;
+    return detail.history;
+  }
+
+  /** 开关服务器上的演示 agent。 */
+  async setDemo(enabled: boolean): Promise<boolean> {
+    if (this.mock) return true;
+    const res = await fetch('/api/demo', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled }),
+    });
+    return res.ok;
+  }
+
+  /** “立即检查”：请求服务器查询 GitHub（结果随快照到达）。 */
+  async checkUpdates(): Promise<boolean> {
+    if (this.mock) return false;
+    const res = await fetch('/api/updates/check', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    return res.ok;
+  }
+
+  // ---------------------------------------------------------------- 时间回溯
+
+  /** 快照来自备用源（时间回溯），而不是 SSE。 */
+  get replaying(): boolean {
+    return this.replay;
+  }
+
+  /** 最新的实时快照（时间回溯期间，`snapshot` 是重建的那个）。 */
+  get liveSnapshot(): OfficeSnapshot | null {
+    return this.replay ? (this.live?.snap ?? null) : this.snapshot;
+  }
+
+  /** 发布来自备用源的快照；第一次调用开启 replay 模式（实时快照被保存）。 */
+  pushReplay(snap: OfficeSnapshot): void {
+    if (!this.replay) {
+      this.replay = true;
+      this.live = this.snapshot ? { snap: this.snapshot, at: Date.now() } : null;
+    }
+    this.setSnapshot(snap);
+  }
+
+  /** 关闭备用源并回到最新的实时快照。 */
+  stopReplay(): void {
+    if (!this.replay) return;
+    this.replay = false;
+    const live = this.live;
+    this.live = null;
+    if (live) {
+      // `serverTime` 按保存的时长向前推进：UI 用刚到达的快照校准时钟。
+      this.setSnapshot({ ...live.snap, serverTime: live.snap.serverTime + (Date.now() - live.at) });
+    } else {
+      this.snapshot = null;
+      this.agentIndex = new Map();
+      this.roomIndex = new Map();
+    }
+  }
+
+  /**
+      * 权限请求的详情（包含参数：命令、diff……）。演示请求在快照中已经是
+      * 完整的；真实请求来自 GET /api/permissions/:id（仅限本机访问）。
+      */
+  async permissionDetail(agentId: string, id: string): Promise<PermissionRequestInfo | undefined> {
+    const inline = this.agent(agentId)?.permission;
+    if (inline?.id === id && inline.input !== undefined) return inline;
+    if (this.mock) return inline?.id === id ? inline : undefined;
+    const res = await fetch(`/api/permissions/${encodeURIComponent(id)}`);
+    if (!res.ok) return undefined;
+    return (await res.json()) as PermissionRequestInfo;
+  }
+
+  /**
+      * 通过办公室回复一个权限请求。成功返回 undefined，否则返回服务器的错误
+      * 信息（请求已被回复、访问不是本机……）。
+      */
+  async decidePermission(id: string, d: PermissionDecision): Promise<string | undefined> {
+    if (this.mock) {
+      const sim = this.mockSim;
+      if (!sim?.decidePermission(id, d)) return tr('此请求已处理。');
+      this.applySnapshot(sim.snapshot());
+      return undefined;
+    }
+    const res = await fetch(`/api/permissions/${encodeURIComponent(id)}/decision`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(d),
+    });
+    if (res.ok) return undefined;
+    try {
+      const body = (await res.json()) as { error?: unknown };
+      if (typeof body.error === 'string') return body.error;
+    } catch {
+      // 响应没有 JSON（例如 guard）：使用默认信息。
+    }
+    return tr('无法回复（错误 {0}）。', [res.status]);
+  }
+
+  /**
+      * 保存项目角色（PUT /api/agents/:id/character）。成功返回 undefined，否则返回错误
+      * 信息（名称已被使用、访问不是本机……）。
+      */
+  async saveCharacter(id: string, body: { name: string; seed: number; parts: AppearanceParts }): Promise<string | undefined> {
+    return this.characterRequest(id, 'PUT', body);
+  }
+
+  /** “恢复随机外观”：删除项目角色（DELETE /api/agents/:id/character）。 */
+  async resetCharacter(id: string): Promise<string | undefined> {
+    return this.characterRequest(id, 'DELETE', {});
+  }
+
+  private async characterRequest(id: string, method: 'PUT' | 'DELETE', body: object): Promise<string | undefined> {
+    if (this.mock || this.replay) return tr('只能在实时办公室中编辑角色。');
+    let res: Response;
+    try {
+      res = await fetch(`/api/agents/${encodeURIComponent(id)}/character`, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+    } catch {
+      return tr('未连接到 OfficeCrew。');
+    }
+    if (res.ok) return undefined;
+    try {
+      const data = (await res.json()) as { error?: unknown };
+      if (typeof data.error === 'string') return data.error;
+    } catch {
+      // 响应没有 JSON（例如 guard）：使用默认信息。
+    }
+    return tr('无法保存角色（错误 {0}）。', [res.status]);
+  }
+
+  // ---------------------------------------------------------------- 通过办公室发消息
+
+  /**
+      * 给 agent 发消息（POST /api/messages）：返回创建的消息（`queued` 状态）或服务器的错误
+      * （该 agent 不接收消息、队列已满、访问不是本机……）。与服务器无连接时抛出异常。
+      * 在 ?mock=1 下投递是模拟的（模拟器给该 agent 添加活动）。
+      */
+  async sendMessage(agentId: string, text: string): Promise<{ message: OutboxMessage } | { error: string }> {
+    if (this.mock) return this.mockSend(agentId, text);
+    const res = await fetch('/api/messages', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ agentId, text }) });
+    let body: unknown;
+    try {
+      body = await res.json();
+    } catch {
+      // 响应没有 JSON（例如 guard）：使用默认信息。
+    }
+    if (res.status === 201 && body && typeof body === 'object') return { message: body as OutboxMessage };
+    const error = (body as { error?: unknown } | undefined)?.error;
+    return { error: typeof error === 'string' ? error : tr('错误 {0}', [res.status]) };
+  }
+
+  /** 消息状态（GET /api/messages/:id）。null = 服务器不认识该消息（404）。无连接时抛出。 */
+  async messageStatus(id: string): Promise<OutboxMessage | null> {
+    if (this.mock) {
+      const m = this.mockOutbox.get(id);
+      return m ? { ...m } : null;
+    }
+    const res = await fetch(`/api/messages/${encodeURIComponent(id)}`);
+    if (res.status === 404) return null;
+    if (!res.ok) throw new Error(tr('错误 {0}', [res.status]));
+    return (await res.json()) as OutboxMessage;
+  }
+
+  /** ?mock=1 下的消息（约 1 s 后由模拟器投递）。 */
+  private mockOutbox = new Map<string, OutboxMessage>();
+  private mockSeq = 0;
+
+  private mockSend(agentId: string, text: string): { message: OutboxMessage } | { error: string } {
+    const a = this.agent(agentId);
+    if (!a) return { error: tr('未知智能体：它是否已离开办公室？') };
+    if (!a.canMessage || a.kind !== 'main' || a.status === 'offline') return { error: tr('此智能体暂时无法接收消息') };
+    const now = Date.now();
+    const msg: OutboxMessage = { id: `mock-${now.toString(36)}-${++this.mockSeq}`, agentId, status: 'queued', createdAt: now, updatedAt: now };
+    this.mockOutbox.set(msg.id, msg);
+    setTimeout(() => {
+      const sim = this.mockSim;
+      const ok = !!sim?.receiveMessage(agentId, text);
+      Object.assign(msg, { status: ok ? 'delivered' : 'failed', updatedAt: Date.now() }, ok ? {} : { error: tr('智能体已离开办公室') });
+      if (ok && sim) this.applySnapshot(sim.snapshot());
+    }, 1_000);
+    return { message: { ...msg } };
+  }
+
+  // ---------------------------------------------------------------- 内部实现
+
+  private emit<K extends keyof StoreEvents>(event: K, value: StoreEvents[K]): void {
+    this.listeners.get(event)?.forEach((cb) => {
+      try {
+        cb(value);
+      } catch (err) {
+        console.error(`[store] listener de "${event}" falhou`, err);
+      }
+    });
+  }
+
+  private setConnection(state: ConnectionState): void {
+    if (this.connection === state) return;
+    this.connection = state;
+    this.emit('connection', state);
+  }
+
+  private applySnapshot(snap: OfficeSnapshot): void {
+    const cur = this.replay ? this.live?.snap : this.snapshot;
+    if (cur && snap.rev < cur.rev && snap.meta.startedAt === cur.meta.startedAt) return;
+    if (this.replay) this.live = { snap, at: Date.now() };
+    else this.setSnapshot(snap);
+    this.checkBuild(snap.meta.build);
+  }
+
+  private setSnapshot(snap: OfficeSnapshot): void {
+    this.snapshot = snap;
+    this.agentIndex = new Map(snap.agents.map((a) => [a.id, a]));
+    this.roomIndex = new Map(snap.rooms.map((r) => [r.id, r]));
+    this.emit('snapshot', snap);
+  }
+
+  private updateAnnounced = false;
+  /** 本页面的 build（见 pageBuild）；为测试暴露。 */
+  pageBuildId: string | undefined = pageBuild();
+
+  /** 当服务器改为提供另一个客户端 build 时通知（一次）。 */
+  private checkBuild(serverBuild: string | undefined): void {
+    if (this.updateAnnounced || this.mock || !serverBuild) return;
+    const current = this.pageBuildId;
+    if (!current || current === serverBuild) return;
+    this.updateAnnounced = true;
+    this.emit('update', { build: serverBuild, current });
+  }
+
+  private applyFeed(items: FeedItem[]): void {
+    if (!items.length) return;
+    const known = new Set(this.feed.map((f) => f.id));
+    const fresh = items.filter((f) => !known.has(f.id));
+    if (!fresh.length) return;
+    this.feed = [...this.feed, ...fresh].slice(-FEED_LIMIT);
+    this.emit('feed', fresh);
+  }
+
+  /** 读取 SSE 事件的 JSON；损坏的消息被忽略，不会中断 stream。 */
+  private parse<T>(ev: Event, what: string): T | null {
+    try {
+      return JSON.parse((ev as MessageEvent).data) as T;
+    } catch (err) {
+      console.warn(`[store] ${what} inválido ignorado`, err);
+      return null;
+    }
+  }
+
+  private startSSE(): void {
+    // 网络恢复（Wi-Fi、VPN）：不等下一个间隔就重连。
+    if (typeof addEventListener === 'function') addEventListener('online', this.onOnline);
+    this.setConnection('connecting');
+    let es: EventSourceLike;
+    try {
+      es = this.openStream('/api/stream');
+    } catch (err) {
+      console.error('[store] não foi possível abrir o stream', err);
+      this.setConnection('closed');
+      this.scheduleRetry();
+      return;
+    }
+    this.source = es;
+    // 已被替换的 stream（重连）的事件不再有效。
+    const current = () => this.source === es;
+    es.addEventListener('open', () => {
+      if (!current()) return;
+      this.attempts = 0;
+      this.clearRetry();
+      this.setConnection('open');
+    });
+    es.addEventListener('error', () => {
+      if (!current()) return;
+      // CONNECTING：浏览器会自己重试。CLOSED：已放弃；重连由我们负责。
+      if (es.readyState === ES_CLOSED) {
+        this.setConnection('closed');
+        this.scheduleRetry();
+      } else {
+        this.setConnection('connecting');
+      }
+    });
+    es.addEventListener('snapshot', (ev) => {
+      if (!current()) return;
+      const snap = this.parse<OfficeSnapshot>(ev, 'snapshot');
+      if (snap) this.applySnapshot(snap);
+    });
+    es.addEventListener('feed', (ev) => {
+      if (!current()) return;
+      const items = this.parse<FeedItem[]>(ev, 'feed');
+      if (items) this.applyFeed(items);
+    });
+    es.addEventListener('notice', (ev) => {
+      if (!current()) return;
+      const n = this.parse<Notice>(ev, 'aviso');
+      if (n) this.emit('notice', n);
+    });
+  }
+
+  private closeSource(): void {
+    this.source?.close();
+    this.source = null;
+  }
+
+  private scheduleRetry(): void {
+    if (this.retryTimer || this.mock || this.stopped) return;
+    const delay = reconnectDelay(this.attempts);
+    this.attempts++;
+    this.retryAt = Date.now() + delay;
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      this.retryAt = null;
+      if (!this.stopped && this.connection === 'closed') {
+        this.closeSource();
+        this.startSSE();
+      }
+    }, delay);
+  }
+
+  private clearRetry(): void {
+    if (this.retryTimer) clearTimeout(this.retryTimer);
+    this.retryTimer = null;
+    this.retryAt = null;
+  }
+
+  /** ?mock=1 模式的模拟器（同时响应模拟的权限请求）。 */
+  private mockSim: DemoSimulator | null = null;
+
+  private startMock(): void {
+    if (this.mockTimer) return;
+    this.setConnection('mock');
+    const sim = new DemoSimulator(mockOptionsFrom(this.search));
+    this.mockSim = sim;
+    this.applySnapshot(sim.snapshot());
+    this.mockTimer = setInterval(() => {
+      const now = Date.now();
+      const r = sim.tick(now);
+      if (r.changed) this.applySnapshot(sim.snapshot(now));
+      this.applyFeed(r.feed);
+      r.notices.forEach((n) => this.emit('notice', n));
+    }, 250);
+  }
+}

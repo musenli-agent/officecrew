@@ -1,0 +1,99 @@
+// 终端窗口顶部的按钮：「从这里接管」（会话开在另一个终端里：在那里结束，然后在这里继续
+// 同一段对话，可交互）和「结束」。两者都需要二次点击。
+// 仅适用于真实的主 agent（demo 的没有进程），且交互式终端已启用。
+import type { AgentInfo } from '../../../shared/types';
+import type { UiContext } from './context';
+import { h, setHidden, setText, setTitle } from './dom';
+import type { PtyControl } from './pty';
+import { ptyControllable } from './ptyapi';
+import { tr } from '../../../shared/i18n';
+
+const CONFIRM_MS = 4000;
+
+type Kind = 'stop' | 'takeover';
+
+export class TermActions {
+  readonly el: HTMLElement;
+  private agent: AgentInfo | null = null;
+  private takeBtn: HTMLButtonElement;
+  private stopBtn: HTMLButtonElement;
+  private msg: HTMLElement;
+  private confirm: Kind | null = null;
+  private confirmTimer: ReturnType<typeof setTimeout> | null = null;
+  private busy = false;
+
+  constructor(
+    private ctx: UiContext,
+    private pty: PtyControl,
+    /** 显示「从这里接管」（会话开在另一个终端）。 */
+    public withTakeover: boolean,
+    /** 结束这个 agent（默认：走 API；在交互式终端中关闭 pty）。 */
+    private onStop?: (agent: AgentInfo) => Promise<void>,
+  ) {
+    this.takeBtn = h('button', { class: 'ui-btn ui-btn--sm ui-btn--accent', type: 'button', on: { click: () => this.run('takeover') } });
+    setTitle(this.takeBtn, tr('结束原终端中的会话，在这里继续同一对话，并可输入消息'));
+    this.stopBtn = h('button', { class: 'ui-btn ui-btn--sm ui-btn--danger', type: 'button', on: { click: () => this.run('stop') } });
+    setTitle(this.stopBtn, tr('结束此 Claude Code 会话（对话将被保存）'));
+    this.msg = h('span', { class: 'ui-termact__msg', role: 'status', hidden: true });
+    this.el = h('span', { class: 'ui-termact', hidden: true }, this.msg, this.takeBtn, this.stopBtn);
+  }
+
+  /** `agent` = 窗口中存在的 agent（null = 历史会话、已退出或没有）。 */
+  render(agent: AgentInfo | null): void {
+    if (agent?.id !== this.agent?.id) {
+      this.resetConfirm();
+      this.showMsg('');
+    }
+    this.agent = agent;
+    const usable = ptyControllable(agent) && this.pty.enabled;
+    setHidden(this.el, !usable);
+    if (!usable) return;
+    setHidden(this.takeBtn, !this.withTakeover);
+    setText(this.takeBtn, this.confirm === 'takeover' ? tr('确认？') : tr('在此接管'));
+    setText(this.stopBtn, this.confirm === 'stop' ? tr('确认？') : tr('结束'));
+    this.takeBtn.classList.toggle('is-confirm', this.confirm === 'takeover');
+    this.stopBtn.classList.toggle('is-confirm', this.confirm === 'stop');
+    this.takeBtn.disabled = this.busy;
+    this.stopBtn.disabled = this.busy;
+  }
+
+  private run(kind: Kind): void {
+    const a = this.agent;
+    if (!a || this.busy) return;
+    if (this.confirm !== kind) {
+      this.resetConfirm();
+      this.confirm = kind;
+      this.confirmTimer = setTimeout(() => {
+        this.resetConfirm();
+        this.ctx.invalidate();
+      }, CONFIRM_MS);
+      this.ctx.invalidate();
+      return;
+    }
+    this.resetConfirm();
+    this.busy = true;
+    this.showMsg(kind === 'stop' ? tr('正在结束…') : tr('正在接管…'));
+    this.ctx.invalidate();
+    const job = kind === 'stop' ? (this.onStop ? this.onStop(a) : this.pty.stop(a.id)) : this.pty.takeover(a.id);
+    job
+      .then(() => this.showMsg(''))
+      .catch((err: Error) => this.showMsg(tr('未能完成：{0}', [err.message]), true))
+      .finally(() => {
+        this.busy = false;
+        this.ctx.invalidate();
+      });
+  }
+
+  private showMsg(text: string, error = false): void {
+    setText(this.msg, text);
+    setHidden(this.msg, !text);
+    setTitle(this.msg, text);
+    this.msg.classList.toggle('is-error', error);
+  }
+
+  private resetConfirm(): void {
+    if (this.confirmTimer) clearTimeout(this.confirmTimer);
+    this.confirmTimer = null;
+    this.confirm = null;
+  }
+}

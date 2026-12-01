@@ -1,0 +1,26 @@
+{
+  "name": "officecrew",
+  "owner": { "name": "musenli", "url": "https://github.com/musenli-agent" },
+  "description": "OfficeCrew 插件：把你的 Claude Code 会话做成科技风虚拟办公室。",
+  "version": "1.0.0",
+  "plugins": [
+    {
+      "name": "officecrew",
+      "source": "./mod/officecrew",
+      "description": "OfficeCrew 主插件：把套餐用量（5 小时与每周）带进办公室，在其他会话需要你时在提示符下方提醒，并提供 /officecrew 命令。",
+      "category": "productivity"
+    },
+    {
+      "name": "officecrew-permissoes",
+      "source": "./mod/officecrew-permissoes",
+      "description": "通过 OfficeCrew 批准或拒绝 Claude Code 的权限请求，并回答智能体的提问（PermissionRequest hook）。",
+      "category": "productivity"
+    },
+    {
+      "name": "officecrew-mensagens",
+      "source": "./mod/officecrew-mensagens",
+      "description": "通过 OfficeCrew 发消息：你在办公室里输入的内容会像在终端里亲自输入一样进入会话。",
+      "category": "productivity"
+    }
+  ]
+}

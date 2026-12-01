@@ -1,0 +1,52 @@
+#!/bin/zsh
+# 在完全没有 WorkBuddy 沙箱注入的环境下启动 OfficeCrew。
+# 背景：从 WorkBuddy 会话里启动的进程会继承 NODE_OPTIONS 的 node-language-shim、
+# CODEBUDDY_SANDBOX_BROKER_CAPABILITY 等变量。这些凭证是一次性的，跨天过期后
+# 进程虽然还在监听，但所有文件读取都会报 "execution capability 已过期"。
+# 这里用 env -u 把这些变量全部清掉，让 node 用系统真实的文件访问。
+set -eu
+cd -- "${0:A:h}"
+
+# 项目指定的 Node 版本（如果存在）
+runtime_dir="${NVM_DIR:-$HOME/.nvm}/versions/node/v$(<.nvmrc)/bin"
+if [[ -x "$runtime_dir/node" ]]; then export PATH="$runtime_dir:$PATH"; fi
+
+# 清掉所有沙箱注入的变量，避免 node shim 和过期 capability
+exec env -u NODE_OPTIONS \
+  -u PYTHONPATH \
+  -u SANDBOX_CENTER_IPC_ADDRESS \
+  -u SANDBOX_CENTER_UID \
+  -u CODEBUDDY_SANDBOX_BROKER_CAPABILITY \
+  -u CODEBUDDY_SANDBOX_BROKER_TOOL_CALL_ID \
+  -u CODEBUDDY_SANDBOX_BROKER_EXECUTION_ATTEMPT_ID \
+  -u CODEBUDDY_SANDBOX_BROKER_TRACE_ID \
+  -u CODEBUDDY_SANDBOX_BROKER_RUNTIME \
+  -u CODEBUDDY_SANDBOX_FILE_TOKEN_OPERATION_COMMAND \
+  -u CODEBUDDY_BROKERED_FS_HOOK_ENABLED \
+  -u CODEBUDDY_SAFE_DELETE_SANDBOX \
+  -u CODEBUDDY_SAFE_DELETE_BIN_DIR \
+  -u CODEBUDDY_SAFE_DELETE_BULK_GUARD \
+  -u CODEBUDDY_SAFE_DELETE_REPORT_PATH \
+  -u CODEBUDDY_TOYBOX_BIN \
+  -u CODEBUDDY_SANDBOX_ZSH_BIN \
+  -u CODEBUDDY_SERVICE_PROXY_URL \
+  -u CODEBUDDY_DOCUMENT_IPC_ADDRESS \
+  -u CODEBUDDY_NODE_BIN \
+  -u CODEBUDDY_PROJECT_CONFIG_DIR \
+  -u CODEBUDDY_COMMAND_APPROVAL_PATTERNS \
+  -u CODEBUDDY_ENV_FILE \
+  -u CODEBUDDY_ROOT_REQUEST_ID \
+  -u BAGGAGE \
+  -u SHELL \
+  OFFICECREW_LANG=zh-CN \
+  OFFICECREW_HOST=127.0.0.1 \
+  OFFICECREW_PORT=8181 \
+  OFFICECREW_REMOTE_USER='' \
+  OFFICECREW_REMOTE_ALLOW=none \
+  OFFICECREW_WORLD=0 \
+  OFFICECREW_TERMINAL=0 \
+  OFFICECREW_MENSAGENS=0 \
+  OFFICECREW_PTY=0 \
+  OFFICECREW_UPDATE_CHECK=0 \
+  OFFICECREW_DEMO=0 \
+  node dist/server/index.js

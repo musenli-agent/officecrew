@@ -1,0 +1,559 @@
+// 用于本地侧测试（server/world/）的假 OfficeCrew World 服务器：契约第一阶段
+// 的 REST 路由，全部在内存中，带一个真的（很小的）ALTCHA，并记录每个收到的请求；以及手工基于 http 的
+// `upgrade` 实现的 WebSocket（`/v1/socket`，第二阶段）（RFC 6455，仅文本，无扩展：OfficeCrew 没有
+// `ws` 包），它像真服务器一样回应 `hello`，确认每个 `uplink`，并回应 `ping`。
+// 第三阶段：DELETE /v1/me/building 之后，数据包会被以 `left` 拒绝，直到 POST /v1/me/building/join；
+// 城市（view、move……）只记录在 `messages` 中：测试用 `conn.send` 发送区域和玩家。
+// 第六阶段：删除账号（代码 FAKE_CODE；该账号的连接会收到 `goodbye: deleted`）、导出数据（每天
+// 一次：第二次变成 429）、可见性中的不活跃提醒，以及维护（`options.maintenance`：所有 REST 路由返回 503
+// `maintenance`，每次 `hello` 都收到 `goodbye: deploy`）。
+import { createHash, createHmac, randomBytes } from 'node:crypto';
+import http from 'node:http';
+import type { AddressInfo, Socket } from 'node:net';
+import {
+  GREETING_IDS,
+  VISIBILITY_DEFAULTS,
+  type GoodbyeReason,
+  type HelloMessage,
+  type Player,
+  type PlayerInput,
+  type Visibility,
+  type WorldAccess,
+  type WorldUplink,
+} from '../../shared/world/protocol';
+import { parsePlayerName, playerNameKey } from '../../shared/world/names-rules';
+
+export interface FakeRequest {
+  method: string;
+  path: string;
+  authorization?: string;
+  userAgent?: string;
+  contentType?: string;
+  body?: Record<string, unknown>;
+}
+
+interface Account {
+  email: string;
+  password: string;
+  verified: boolean;
+  access: WorldAccess;
+  code: string;
+  player?: Player;
+  /** 注册时预留的玩家名，保留到角色存在为止（旧账号：缺失）。 */
+  reservedName?: string;
+  locale: string;
+  invite?: string;
+  /** 被主人暂停的建筑（POST /v1/me/building/pause）。 */
+  buildingPaused?: boolean;
+  /** 主人离开世界的次数（DELETE /v1/me/building）。 */
+  buildingLeft?: number;
+  /** 现在在世界之外（DELETE 之后没有 join）：数据包会以 `left` 被拒绝。 */
+  left?: boolean;
+  /** 回到世界的次数（POST /v1/me/building/join）。 */
+  buildingJoined?: number;
+  /** 邮件不活跃提醒（缺失 = 从未发送；真服务器默认保存 true）。 */
+  notifyInactivity?: boolean;
+  /** 已请求 POST /v1/me/delete（代码是 FAKE_CODE）。 */
+  deleteRequested?: boolean;
+  /** 已做的导出次数（GET /v1/me/export；同一“天”的第二次收到 429）。 */
+  exports?: number;
+  /** GET /v1/me 中额外的字段（第五阶段：`building` 带当天点赞、代码和摘要；`blocked`）。 */
+  meExtra?: Record<string, unknown>;
+}
+
+/** 一个假的 WebSocket 连接。 */
+export interface FakeConnection {
+  id: number;
+  /** 连接打开的时间（ms）。 */
+  openedAt: number;
+  /** 账号邮箱，在 `welcome` 之后。 */
+  email?: string;
+  /** upgrade 请求的路径和 query（token 绝不可能在这里）。 */
+  url: string;
+  headers: http.IncomingHttpHeaders;
+  open: boolean;
+  /** 通过 close 帧关闭（true）还是断开（false）；打开期间为 undefined。 */
+  closedCleanly?: boolean;
+  /** 收到的消息，按顺序。 */
+  messages: Array<Record<string, unknown>>;
+  send(msg: unknown): void;
+  /** 发送 `goodbye` 并关闭（像真服务器那样）。 */
+  goodbye(reason: GoodbyeReason): void;
+  /** 不打招呼直接断开 TCP（网络中断）。 */
+  drop(): void;
+}
+
+export interface FakeSocketOptions {
+  /**
+   * 对 `hello` 的回应：`auto` 像真服务器那样校验 token、等待列表和角色；一个原因
+   * 会强制发送 `goodbye`；`silent` 不回应。
+   */
+  hello: 'auto' | 'welcome' | 'silent' | GoodbyeReason;
+  /** 对每个 `uplink` 的回应：`ok`（{at, bytes}）、`silent`，或 ack 的错误代码。 */
+  ack: 'ok' | 'silent' | string;
+  /** 对 `ping` 回应 `pong`。 */
+  pong: boolean;
+  /** 回应客户端的 close（false = 服务器沉默：连接会一直挂着）。 */
+  answerClose: boolean;
+  /** 会放进 `welcome` 的建筑（WorldBuildingPublic），如果有的话。 */
+  building?: Record<string, unknown>;
+}
+
+export interface FakeSocket {
+  connections: FakeConnection[];
+  hellos: HelloMessage[];
+  /** 每个收到的 uplink，带数据包 JSON 的字节数。 */
+  uplinks: Array<{ conn: number; uplink: WorldUplink; bytes: number; at: number }>;
+  pings: number;
+  options: FakeSocketOptions;
+  /** 现在打开的连接。 */
+  readonly open: FakeConnection[];
+}
+
+export interface FakeWorld {
+  base: string;
+  ws: FakeSocket;
+  requests: FakeRequest[];
+  accounts: Map<string, Account>;
+  /** token -> {email, deviceId}（只有有效的那些）。 */
+  devices: Map<string, { email: string; deviceId: string }>;
+  /**
+   * 登录要求 ALTCHA（模拟“尝试次数过多”）；`pauseDelayMs` 只延迟 /v1/me/building/pause 的响应；
+   * `buildingFailures` 让接下来的 N 次 /v1/me/building* 调用返回 503。
+   */
+  options: { loginNeedsAltcha: boolean; altchaMax: number; delayMs: number; pauseDelayMs: number; buildingFailures: number; maintenance: boolean };
+  close(): Promise<void>;
+}
+
+const SECRET = 'fake-world-secret';
+export const FAKE_CODE = '123456';
+
+function sha256(s: string): string {
+  return createHash('sha256').update(s).digest('hex');
+}
+
+export async function startFakeWorld(): Promise<FakeWorld> {
+  const requests: FakeRequest[] = [];
+  const accounts = new Map<string, Account>();
+  const devices = new Map<string, { email: string; deviceId: string }>();
+  const options = { loginNeedsAltcha: false, altchaMax: 2_000, delayMs: 0, pauseDelayMs: 0, buildingFailures: 0, maintenance: false };
+  let deviceSeq = 0;
+
+  const send = (res: http.ServerResponse, status: number, body?: unknown) => {
+    if (body === undefined) {
+      res.writeHead(status);
+      res.end();
+      return;
+    }
+    const data = JSON.stringify(body);
+    res.writeHead(status, { 'Content-Type': 'application/json' });
+    res.end(data);
+  };
+  const error = (res: http.ServerResponse, status: number, code: string) => send(res, status, { error: { code, message: `fake ${code}` } });
+
+  const altchaOk = (payload: unknown): boolean => {
+    try {
+      const p = JSON.parse(Buffer.from(String(payload), 'base64').toString('utf8')) as Record<string, unknown>;
+      const signature = createHmac('sha256', SECRET).update(String(p.challenge)).digest('hex');
+      return p.algorithm === 'SHA-256' && p.signature === signature && sha256(`${p.salt}${p.number}`) === p.challenge && typeof p.took === 'number';
+    } catch {
+      return false;
+    }
+  };
+  const newDevice = (email: string) => {
+    const token = randomBytes(32).toString('base64url');
+    const deviceId = `dev_${++deviceSeq}`;
+    devices.set(token, { email, deviceId });
+    return { deviceId, token, access: accounts.get(email)!.access };
+  };
+  /** 该名称（按 key）已属于其他账号：在注册时预留，或属于某个角色。 */
+  const nameTaken = (key: string, self: Account | undefined): boolean =>
+    [...accounts.values()].some((o) => o !== self && (o.player ? playerNameKey(o.player.name) === key : o.reservedName !== undefined && playerNameKey(o.reservedName) === key));
+  const me = (email: string, token: string) => {
+    const a = accounts.get(email)!;
+    const list = [...devices.entries()].filter(([, d]) => d.email === email);
+    return {
+      account: {
+        emailMasked: `${email[0]}***${email.slice(email.indexOf('@'))}`,
+        access: a.access,
+        locale: a.locale,
+        createdAt: '2026-10-15T00:00:00Z',
+        reservedName: a.player ? null : (a.reservedName ?? null),
+      },
+      ...(a.player ? { player: a.player } : {}),
+      left: !!a.left,
+      devices: list.map(([t, d], i) => ({ id: d.deviceId, label: `Dispositivo ${i + 1}`, createdAt: '2026-10-15T00:00:00Z', lastSeenAt: '2026-10-15T00:00:00Z', current: t === token })),
+      ...a.meExtra,
+    };
+  };
+
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('end', async () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      let body: Record<string, unknown> | undefined;
+      try {
+        body = raw ? (JSON.parse(raw) as Record<string, unknown>) : undefined;
+      } catch {
+        return error(res, 400, 'invalid');
+      }
+      const path = (req.url ?? '/').split('?')[0];
+      const method = req.method ?? 'GET';
+      requests.push({
+        method,
+        path,
+        authorization: req.headers.authorization,
+        userAgent: req.headers['user-agent'],
+        contentType: req.headers['content-type'],
+        body,
+      });
+      if (options.delayMs) await new Promise((ok) => setTimeout(ok, options.delayMs));
+      if (options.maintenance) return error(res, 503, 'maintenance');
+      const b = body ?? {};
+      const bearer = /^Bearer (\S+)$/.exec(req.headers.authorization ?? '')?.[1];
+      const device = bearer ? devices.get(bearer) : undefined;
+      const needAuth = path.startsWith('/v1/me') || path === '/v1/auth/logout';
+      if (needAuth && !device) return error(res, 401, 'unauthorized');
+
+      if (method === 'GET' && path === '/v1/altcha') {
+        const salt = `s${randomBytes(6).toString('hex')}?expires=${Date.now() + 600_000}`;
+        const n = Math.floor(Math.random() * options.altchaMax);
+        const challenge = sha256(`${salt}${n}`);
+        return send(res, 200, { algorithm: 'SHA-256', challenge, salt, maxnumber: options.altchaMax, signature: createHmac('sha256', SECRET).update(challenge).digest('hex') });
+      }
+      if (method === 'POST' && path === '/v1/auth/register') {
+        // 名称在 ALTCHA 和密码之前校验；`name_taken` 对任何账号的预留和角色都有效。
+        const name = parsePlayerName(b.name);
+        if (!name.ok) return error(res, 422, name.code);
+        if (nameTaken(name.key, undefined)) return error(res, 409, 'name_taken');
+        if (!altchaOk(b.altcha)) return error(res, 400, 'altcha_invalid');
+        if (b.tos !== 'v1' || typeof b.email !== 'string' || typeof b.password !== 'string') return error(res, 400, 'invalid');
+        if (!accounts.has(b.email)) {
+          accounts.set(b.email, { email: b.email, password: b.password, verified: false, access: 'waiting', code: FAKE_CODE, locale: String(b.locale), invite: b.invite as string | undefined, reservedName: name.name });
+        }
+        return send(res, 202, {});
+      }
+      if (method === 'POST' && path === '/v1/auth/verify') {
+        const a = accounts.get(String(b.email));
+        if (!a || b.code !== a.code) return error(res, 400, 'invalid_code');
+        a.verified = true;
+        return send(res, 200, newDevice(a.email));
+      }
+      if (method === 'POST' && path === '/v1/auth/login') {
+        if (options.loginNeedsAltcha && !altchaOk(b.altcha)) return error(res, 400, 'altcha_required');
+        const a = accounts.get(String(b.email));
+        if (!a || a.password !== b.password) return error(res, 401, 'invalid_credentials');
+        if (!a.verified) return error(res, 403, 'email_not_verified');
+        return send(res, 200, newDevice(a.email));
+      }
+      if (method === 'POST' && path === '/v1/auth/logout') {
+        devices.delete(bearer!);
+        return send(res, 204);
+      }
+      if (method === 'POST' && (path === '/v1/auth/resend' || path === '/v1/auth/password/forgot')) {
+        return altchaOk(b.altcha) ? send(res, 202, {}) : error(res, 400, 'altcha_invalid');
+      }
+      if (method === 'POST' && path === '/v1/auth/password/reset') {
+        const a = accounts.get(String(b.email));
+        if (!a || b.code !== a.code) return error(res, 400, 'invalid_code');
+        a.password = String(b.password);
+        for (const [t, d] of devices) if (d.email === a.email) devices.delete(t);
+        return send(res, 204);
+      }
+      if (method === 'GET' && path === '/v1/me') return send(res, 200, me(device!.email, bearer!));
+      if (method === 'PUT' && path === '/v1/me/player') {
+        const a = accounts.get(device!.email)!;
+        const input = b as unknown as PlayerInput;
+        // 带预留创建：名称就是预留（请求体中的 `name` 被忽略）；没有预留时 `name` 必填。
+        // 更新时，缺失的 `name` 保持不变。
+        const raw = !a.player && a.reservedName ? a.reservedName : input.name === undefined && a.player ? a.player.name : input.name;
+        const name = parsePlayerName(raw);
+        if (!name.ok) return error(res, 422, name.code);
+        if (nameTaken(name.key, a)) return error(res, 409, 'name_taken');
+        a.player = { ...input, name: name.name, visibility: a.player?.visibility ?? { ...VISIBILITY_DEFAULTS }, updatedAt: '2026-10-15T12:00:00Z', country: 'BR' };
+        delete a.reservedName;
+        return send(res, 200, { ...a.player, internalScore: 99 });
+      }
+      if (method === 'PUT' && path === '/v1/me/visibility') {
+        const a = accounts.get(device!.email)!;
+        const { notifyInactivity, ...rest } = b as unknown as Visibility;
+        if (typeof notifyInactivity === 'boolean') a.notifyInactivity = notifyInactivity;
+        // 像旧服务器一样，只在有人发送过该提醒后才返回它。
+        const v: Visibility = { ...rest, ...(a.notifyInactivity !== undefined ? { notifyInactivity: a.notifyInactivity } : {}) };
+        if (a.player) a.player.visibility = v;
+        return send(res, 200, v);
+      }
+      if (method === 'POST' && path === '/v1/me/delete') {
+        accounts.get(device!.email)!.deleteRequested = true;
+        return send(res, 202, {});
+      }
+      if (method === 'POST' && path === '/v1/me/delete/confirm') {
+        const email = device!.email;
+        const a = accounts.get(email)!;
+        if (!a.deleteRequested || b.code !== FAKE_CODE) return error(res, 400, 'invalid_code');
+        accounts.delete(email);
+        for (const [t, d] of devices) if (d.email === email) devices.delete(t);
+        for (const c of ws.connections) if (c.open && c.email === email) c.goodbye('deleted');
+        return send(res, 204);
+      }
+      if (method === 'GET' && path === '/v1/me/export') {
+        const a = accounts.get(device!.email)!;
+        a.exports = (a.exports ?? 0) + 1;
+        if (a.exports > 1) {
+          res.setHeader('Retry-After', '86400');
+          return error(res, 429, 'rate_limited');
+        }
+        // 按 WorldExport（protocol.ts）的格式，包含这个假服务器知道的内容。
+        return send(res, 200, {
+          format: 'officecrew-world-export',
+          version: 1,
+          exportedAt: '2026-10-15T12:00:00Z',
+          account: {
+            id: 'acc_1', email: a.email, locale: a.locale, access: a.access, createdAt: '2026-10-15T00:00:00Z', notifyInactivity: a.notifyInactivity ?? true,
+            reservedName: a.player ? null : (a.reservedName ?? null), country: 'BR', signupIp: '127.0.0.1', lastLoginIp: '127.0.0.1', lastLoginAt: '2026-10-15T00:00:00Z',
+          },
+          player: a.player ?? null,
+          visibility: a.player?.visibility ?? null,
+          devices: [...devices.values()].filter((d) => d.email === a.email).map((_d, i) => ({ label: `Dispositivo ${i + 1}`, createdAt: '2026-10-15T00:00:00Z', lastSeenAt: '2026-10-15T00:00:00Z', revokedAt: null })),
+          building: null,
+          likesGiven: [],
+          blocks: [],
+          reportsMade: [],
+          stampsReceived: [],
+        });
+      }
+      if (path.startsWith('/v1/me/building') && options.buildingFailures > 0) {
+        options.buildingFailures--;
+        return error(res, 503, 'unavailable');
+      }
+      if (method === 'DELETE' && path === '/v1/me/building') {
+        const a = accounts.get(device!.email)!;
+        a.buildingLeft = (a.buildingLeft ?? 0) + 1;
+        a.buildingPaused = false;
+        a.left = true;
+        return send(res, 204);
+      }
+      if (method === 'POST' && path === '/v1/me/building/join') {
+        const a = accounts.get(device!.email)!;
+        a.buildingJoined = (a.buildingJoined ?? 0) + 1;
+        a.left = false;
+        return send(res, 200, { state: 'joined' });
+      }
+      if (method === 'POST' && (path === '/v1/me/building/pause' || path === '/v1/me/building/resume')) {
+        const a = accounts.get(device!.email)!;
+        if (path.endsWith('/pause') && options.pauseDelayMs) await new Promise((ok) => setTimeout(ok, options.pauseDelayMs));
+        a.buildingPaused = path.endsWith('/pause');
+        return send(res, 200, { state: a.buildingPaused ? 'paused' : 'online' });
+      }
+      const revoke = /^\/v1\/me\/devices\/([^/]+)\/revoke$/.exec(path);
+      if (method === 'POST' && revoke) {
+        const found = [...devices.entries()].find(([, d]) => d.email === device!.email && d.deviceId === revoke[1]);
+        if (!found) return error(res, 404, 'not_found');
+        devices.delete(found[0]);
+        return send(res, 204);
+      }
+      return error(res, 404, 'not_found');
+    });
+  });
+  const ws = attachFakeSocket(server, { accounts, devices, options });
+  await new Promise<void>((ok) => server.listen(0, '127.0.0.1', ok));
+  return {
+    base: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    ws,
+    requests,
+    accounts,
+    devices,
+    options,
+    close: () =>
+      new Promise<void>((ok) => {
+        for (const c of ws.connections) c.drop();
+        server.closeAllConnections();
+        server.close(() => ok());
+      }),
+  };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 最小 WebSocket（RFC 6455）
+// ---------------------------------------------------------------------------------------------------------------
+
+const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+
+function frame(opcode: number, payload: Buffer): Buffer {
+  const len = payload.length;
+  const head = len < 126 ? Buffer.alloc(2) : len < 65536 ? Buffer.alloc(4) : Buffer.alloc(10);
+  head[0] = 0x80 | opcode;
+  if (len < 126) head[1] = len;
+  else if (len < 65536) {
+    head[1] = 126;
+    head.writeUInt16BE(len, 2);
+  } else {
+    head[1] = 127;
+    head.writeBigUInt64BE(BigInt(len), 2);
+  }
+  return Buffer.concat([head, payload]);
+}
+
+function attachFakeSocket(
+  server: http.Server,
+  world: { accounts: Map<string, Account>; devices: Map<string, { email: string; deviceId: string }>; options: { maintenance: boolean } },
+): FakeSocket {
+  const fake: FakeSocket = {
+    connections: [],
+    hellos: [],
+    uplinks: [],
+    pings: 0,
+    options: { hello: 'auto', ack: 'ok', pong: true, answerClose: true },
+    get open() {
+      return this.connections.filter((c) => c.open);
+    },
+  };
+  server.on('upgrade', (req: http.IncomingMessage, socket: Socket) => {
+    const key = req.headers['sec-websocket-key'];
+    if ((req.url ?? '').split('?')[0] !== '/v1/socket' || typeof key !== 'string') {
+      socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+      return;
+    }
+    const accept = createHash('sha1').update(key + WS_GUID).digest('base64');
+    // 没有 Sec-WebSocket-Extensions：客户端提供 permessage-deflate，而这里一切都保持不压缩。
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    socket.setNoDelay(true);
+    let buf = Buffer.alloc(0);
+    let fragments: Buffer[] = [];
+    let welcomed = false;
+    let account: Account | undefined;
+    const conn: FakeConnection = {
+      id: fake.connections.length + 1,
+      openedAt: Date.now(),
+      url: req.url ?? '',
+      headers: req.headers,
+      open: true,
+      messages: [],
+      send: (msg) => {
+        if (conn.open) socket.write(frame(0x1, Buffer.from(JSON.stringify(msg))));
+      },
+      goodbye: (reason) => {
+        conn.send({ t: 'goodbye', reason });
+        close(1000);
+      },
+      drop: () => {
+        conn.open = false;
+        conn.closedCleanly ??= false;
+        socket.destroy();
+      },
+    };
+    fake.connections.push(conn);
+    const close = (code: number) => {
+      if (!conn.open) return;
+      const payload = Buffer.alloc(2);
+      payload.writeUInt16BE(code, 0);
+      socket.write(frame(0x8, payload));
+      conn.open = false;
+      conn.closedCleanly = true;
+      socket.end();
+    };
+    const onHello = (hello: HelloMessage) => {
+      fake.hellos.push(hello);
+      let answer = fake.options.hello;
+      if (answer === 'silent') return;
+      // 维护期间，真服务器会用 `deploy` 让所有人离开（客户端会带等待重试）。
+      if (world.options.maintenance) return conn.goodbye('deploy');
+      if (answer === 'auto') {
+        const device = world.devices.get(String(hello.token));
+        const account = device ? world.accounts.get(device.email) : undefined;
+        answer = !account ? 'unauthorized' : account.access === 'waiting' ? 'waiting' : !account.player ? 'no_player' : 'welcome';
+      }
+      if (answer !== 'welcome') return conn.goodbye(answer);
+      welcomed = true;
+      const device = world.devices.get(String(hello.token));
+      account = device ? world.accounts.get(device.email) : undefined;
+      conn.email = device?.email;
+      conn.send({
+        t: 'welcome',
+        me: { id: 'acc_1', name: 'Ana Pixel', look: 'f', parts: {}, traits: ['games', 'cafeina'], intro: 'coffee', visibility: { ...VISIBILITY_DEFAULTS }, updatedAt: '2026-10-15T12:00:00Z' },
+        access: 'approved',
+        ...(fake.options.building ? { building: fake.options.building } : {}),
+        city: { districts: ['centro'], lotSize: { w: 14, h: 12 }, blockSize: { w: 3, h: 2 } },
+        greetings: [...GREETING_IDS],
+        minVersion: '0.0.0',
+        rev: 0,
+      });
+    };
+    const onText = (text: string) => {
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        return close(1008);
+      }
+      conn.messages.push(msg);
+      if (msg.t === 'hello') return onHello(msg as unknown as HelloMessage);
+      if (msg.t === 'ping') {
+        fake.pings++;
+        if (fake.options.pong) conn.send({ t: 'pong' });
+        return;
+      }
+      if (msg.t === 'uplink' && welcomed) {
+        const uplink = msg.uplink as WorldUplink;
+        const bytes = Buffer.byteLength(JSON.stringify(uplink));
+        const at = Date.now();
+        fake.uplinks.push({ conn: conn.id, uplink, bytes, at });
+        if (account?.left) conn.send({ t: 'uplink.ack', error: 'left' });
+        else if (fake.options.ack === 'ok') conn.send({ t: 'uplink.ack', at, bytes });
+        else if (fake.options.ack !== 'silent') conn.send({ t: 'uplink.ack', error: fake.options.ack });
+      }
+    };
+    socket.on('data', (chunk: Buffer) => {
+      buf = Buffer.concat([buf, chunk]);
+      for (;;) {
+        if (buf.length < 2) return;
+        const fin = (buf[0] & 0x80) !== 0;
+        const opcode = buf[0] & 0x0f;
+        const masked = (buf[1] & 0x80) !== 0;
+        let len = buf[1] & 0x7f;
+        let off = 2;
+        if (len === 126) {
+          if (buf.length < 4) return;
+          len = buf.readUInt16BE(2);
+          off = 4;
+        } else if (len === 127) {
+          if (buf.length < 10) return;
+          len = Number(buf.readBigUInt64BE(2));
+          off = 10;
+        }
+        const maskOff = off;
+        if (masked) off += 4;
+        if (buf.length < off + len) return;
+        const payload = Buffer.from(buf.subarray(off, off + len));
+        if (masked) for (let i = 0; i < payload.length; i++) payload[i] ^= buf[maskOff + (i % 4)];
+        buf = buf.subarray(off + len);
+        if (opcode === 0x8) {
+          if (fake.options.answerClose) return close(1000);
+          continue;
+        }
+        if (opcode === 0x9) {
+          socket.write(frame(0xa, payload));
+          continue;
+        }
+        if (opcode === 0xa) continue;
+        if (opcode === 0x1 || opcode === 0x0) {
+          fragments.push(payload);
+          if (!fin) continue;
+          const text = Buffer.concat(fragments).toString('utf8');
+          fragments = [];
+          onText(text);
+        }
+      }
+    });
+    const gone = () => {
+      if (conn.open) {
+        conn.open = false;
+        conn.closedCleanly ??= false;
+      }
+    };
+    socket.on('close', gone);
+    socket.on('error', gone);
+  });
+  return fake;
+}

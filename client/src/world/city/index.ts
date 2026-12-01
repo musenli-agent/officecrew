@@ -1,0 +1,797 @@
+// OfficeCrew World 的城市场景：连接流（net/world-stream.ts：本地服务器的或演示模式的假城市）、
+// 状态、我的玩家、相机、绘制、输入、卡片和小地图。由 app.ts 在
+// “世界”按钮打开场景时组装；只有场景在屏幕上时流才存在（显示时打开，隐藏时关闭）。
+// 轻社交（阶段 5：点赞、打招呼、敲门、资料、“前往”、广场和外立面）位于
+// social.ts，通过少量钩子连接（消息、快照、帧、绘制、卡片和按键）。
+// 我的角色只有带着服务器验证过的位置（快照或消息中的 `pos`）才出现在街上：不会有
+// `move` 出自猜测的位置。缺失（`afk`）时，他停在原地；停在长椅上则坐下。
+// 访问（阶段 4）：距离楼宇门口至多 ENTER_RADIUS tile 时，“进入 (E)”发送 `enter`；到来的
+// `building` 会在上层打开访问场景（world/visit/），城市暂停（不绘制、不响应键盘也不发 `move`）且流
+// 保持打开；之后到来的 `pos` 表示回到街上、门口处。拒绝（`notice`）会在屏幕上显示为提示。
+// 在同一页面回到城市（resume.ts）：关闭时的相机和缩放，旧的画面保留到
+// 新快照到达，初始 `pos` 与最后一次相同则什么都不动（不同位置：直接跳，不做动画）。
+import * as artModule from '../../art';
+import type { ArtModule } from '../../art/api';
+import { TILE } from '../../art/api';
+import { tr } from '../../../../shared/i18n';
+import { blockAt, chunkOf, lotDoor } from '../../../../shared/world/city';
+import type { WorldSceneInside } from '../../../../shared/world/api';
+import type { AwaySummary } from '../../../../shared/world/protocol';
+import { parseAwaySummary } from '../../../../shared/world/scene';
+import type { WorldStream, WorldStreamEvent } from '../../net/world-stream';
+import type { WorldOptions } from '../api';
+import { Camera } from '../camera';
+import { PathFinder } from '../path/astar';
+import { h } from '../../ui/dom';
+import { worldErrorText } from '../../ui/world/world-model';
+import { CityCards } from './cards';
+import { CityInput } from './input';
+import { buildWalkGrid, nearestDoor, nearestWalkableTile, walkRectFor, walkable } from './layout';
+import { Minimap } from './minimap';
+import { noticeText, type NoticePlace } from './notice';
+import { createVisitScene, type VisitScene } from '../visit';
+import { LocalPlayer, MoveSender, pathPoints } from './players';
+import { CityRenderer } from './scene';
+import { resumePlacement, type CityResume } from './resume';
+import { CitySocial } from './social';
+import { CityState, type CityEffect } from './state';
+
+const art: ArtModule = artModule;
+
+/** 城市的最小缩放：1400 × 900 的屏幕上约 200 个地块。 */
+export const CITY_MIN_ZOOM = 0.28;
+/** 低于 1 的额外缩放级别（办公室的相机只有设备每像素的整数级别）。 */
+const LOW_LEVELS = [0.375, 0.5, 0.75];
+/** 后台标签页按此间隔（ms）重复发送位置。 */
+const KEEPALIVE_MS = 30_000;
+/**
+ * 与门口正面（`lotDoor(lot).front`）相距至此（tile）以内可“进入 (E)”，与世界上服务器的算法相同（它留
+ * 1 tile 的余量）。TODO：等服务器发布后改用 shared/world/city.ts 中的 `ENTER_RADIUS`/`doorDistance`（该
+ * 文件在服务器上有 hash）。
+ */
+export const ENTER_RADIUS = 2;
+/** `enter` 之后在此时间内的提示就是门的回应（已关闭、已满、太远……）。 */
+const DOOR_NOTICE_MS = 5_000;
+
+class CityCamera extends Camera {
+  override levels(): number[] {
+    const set = new Set(super.levels());
+    for (const z of LOW_LEVELS) if (z >= this.minZoom - 1e-6) set.add(z);
+    set.add(this.minZoom);
+    return [...set].sort((a, b) => a - b);
+  }
+}
+
+export interface CitySceneOptions {
+  canvas: HTMLCanvasElement;
+  /** 卡片、小地图、提示和通知的挂载点（#ui，带界面样式）。 */
+  uiRoot: HTMLElement;
+  /** 打开流（net/world-stream.ts：本地服务器的或假实现）。每次场景出现时调用。 */
+  openStream: () => WorldStream;
+  /** 办公室的选项（白天/夜晚、名字）。 */
+  options: () => WorldOptions;
+  /** 顶栏覆盖的边距（CSS px）。 */
+  topInset: () => number;
+  /** OfficeCrew 版本（被访问的办公室通过 `meta.version` 携带）。 */
+  version?: () => string;
+}
+
+export interface CityScene {
+  readonly visible: boolean;
+  show(): void;
+  hide(): void;
+  zoomBy(factor: number): void;
+  /** 相机回到玩家。 */
+  recenter(): void;
+  /** 相机停在某个点（tile），在玩家行走前不跟随（截图、调试）。 */
+  lookAt(x: number, y: number, zoom?: number): void;
+  /** Esc：关闭打开的卡片（true）或没有可关闭的内容（false）。 */
+  escape(): boolean;
+  destroy(): void;
+  /** 性能测量（调试和性能脚本）。 */
+  perf(): { frames: number; drawAvgMs: number; drawP95Ms: number; drawMaxMs: number; fps: number; buildings: number; zoom: number };
+  /** 清零测量（只测稳定状态，不含生成 sprite 的那一帧）。 */
+  perfReset(): void;
+  readonly camera: Camera;
+  readonly state: CityState;
+  /** 我的玩家（调试和浏览器内测试）。 */
+  me(): { x: number; y: number; moving: boolean; seated: boolean } | null;
+  /** 某个 tile 位置对应的屏幕点（canvas 的 CSS px）。 */
+  toScreen(x: number, y: number): { x: number; y: number };
+  /** 进入楼宇（`enter`）：从门口（至多 ENTER_RADIUS tile）或我自己的楼宇从任何位置。 */
+  enter(buildingId: string): void;
+  /** “看看别人看到的样子”：城市就绪后立即进入我的楼宇。 */
+  visitOwn(): void;
+  /** 当前打开的访问场景（在街上为 null）。 */
+  visit(): VisitScene | null;
+  /** 城市中某栋楼宇的门口正面（tile），或 null（调试和截图）。 */
+  doorOf(buildingId: string): { x: number; y: number } | null;
+  /** 通过 A* 走到 (x, y) tile，如同点击地面（调试和截图）。 */
+  walkTo(x: number, y: number): boolean;
+}
+
+export function createCityScene(o: CitySceneOptions): CityScene {
+  const camera = new CityCamera();
+  camera.minZoom = CITY_MIN_ZOOM;
+  camera.bounds = { x: -1e7, y: -1e7, w: 2e7, h: 2e7 };
+  let state = new CityState();
+  let renderer = new CityRenderer(o.canvas, art, camera, state);
+  let stream: WorldStream | null = null;
+  let me: LocalPlayer | null = null;
+  let sender: MoveSender | null = null;
+  let following = true;
+  let visible = false;
+  let raf = 0;
+  let lastTs = 0;
+  let mouse: { x: number; y: number } | null = null;
+  let keepAlive: ReturnType<typeof setInterval> | null = null;
+  /** 我所在的 chunk（切换时，3×3 之外的 chunk 会从状态中移除）。 */
+  let myChunk = '';
+  /** 在楼宇内部：访问场景（城市在下方静止，流保持打开）。 */
+  let visit: VisitScene | null = null;
+  /** 隐藏时：相机、缩放以及我当时的位置，以便城市原样恢复（resume.ts）。 */
+  let resume: CityResume | null = null;
+  /** 角色在街上时重新打开：旧的城市画面留在屏幕上静止不动，直到新流的快照到达。 */
+  let resuming = false;
+  /** 回来的快照没有 `pos`：由第一个 `pos` 决定（同一位置或直接去新位置）。 */
+  let resumeAwaitingPos = false;
+  /** 流最后一次的“你离开期间”（时间戳会送到我楼宇的接待台画面）。 */
+  let awaySummary: AwaySummary | undefined;
+  /** 最后一次发送的 `enter`（紧随其后的提示属于该门）。 */
+  let entering: { id: string; at: number } | null = null;
+  /** 在城市就绪前请求的“看看别人看到的样子”。 */
+  let pendingOwn = false;
+  const finder = new PathFinder(buildWalkGrid({ x: 0, y: 0, w: 4, h: 4 }).grid);
+  const frameMs: number[] = [];
+  const rafGaps: number[] = [];
+
+  // ------------------------------------------------------------------ DOM：卡片、小地图、提示、通知
+
+  let social: CitySocial | null = null;
+  const cards = new CityCards({
+    showBuilding: (id) => focusBuilding(id),
+    topInset: () => o.topInset(),
+    enter: (id) => enter(id),
+    extras: (kind, id) => social?.cardExtras(kind, id) ?? null,
+  });
+  const minimap = new Minimap((tile) => {
+    following = false;
+    const z = camera.zoom;
+    const c = camera.centerFor(tile.x * TILE, tile.y * TILE, z);
+    camera.animateTo(c.x, c.y, z, Date.now(), 380);
+  });
+  const toast = h('div', { class: 'ui-city-toast', role: 'status', attrs: { 'aria-live': 'polite' }, hidden: true });
+  const loading = h('div', { class: 'ui-city-loading', text: tr('正在进入城市…') });
+  const help = h(
+    'div',
+    { class: 'ui-city-help', attrs: { 'aria-hidden': 'true' } },
+    h('span', {}, h('kbd', { text: 'WASD' }), ' ', tr('步行')),
+    h('span', {}, h('kbd', { text: 'Shift' }), ' ', tr('奔跑')),
+    h('span', {}, h('kbd', { text: tr('点击') }), ' ', tr('前往')),
+    h('span', {}, h('kbd', { text: 'E' }), ' ', tr('进入')),
+    h('span', {}, h('kbd', { text: 'Esc' }), ' ', tr('办公室｜escritório')),
+  );
+  const layer = h('div', { class: 'ui-city', hidden: true }, cards.el, minimap.el, help, toast, loading);
+  o.uiRoot.append(layer);
+  social = new CitySocial({
+    state: () => state,
+    renderer: () => renderer,
+    camera,
+    canvas: o.canvas,
+    send: (cmds) => stream?.send(cmds),
+    me: () => (me ? { x: me.x, y: me.y } : null),
+    cards,
+    toast: (text) => showToast(text),
+    active: () => visible,
+    teleported: () => {
+      // 传送：相机一起移动（不穿过城市），周围的 chunk 会更新
+      if (!me) return;
+      following = true;
+      camera.stop();
+      const c = camera.centerFor(me.x * TILE, me.y * TILE - 12, camera.zoom);
+      camera.x = c.x;
+      camera.y = c.y;
+      myChunk = '';
+    },
+    replay: (msg) => {
+      const eff = state.apply(msg, performance.now());
+      if (eff) onEffect(eff);
+    },
+    testFireworks: () => (stream as { celebrate?: () => void } | null)?.celebrate?.(),
+  });
+  layer.append(social.el);
+  help.append(...social.helpItems());
+  let toastTimer: ReturnType<typeof setTimeout> | null = null;
+  const showToast = (text: string) => {
+    toast.textContent = text;
+    toast.hidden = false;
+    toast.classList.remove('is-in');
+    void toast.offsetWidth;
+    toast.classList.add('is-in');
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => (toast.hidden = true), 2600);
+  };
+
+  // ------------------------------------------------------------------ 尺寸
+
+  const resize = () => {
+    const dpr = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
+    const w = o.canvas.clientWidth || window.innerWidth;
+    const hh = o.canvas.clientHeight || window.innerHeight;
+    const pw = Math.floor(w * dpr);
+    const ph = Math.floor(hh * dpr);
+    if (o.canvas.width !== pw || o.canvas.height !== ph) {
+      o.canvas.width = pw;
+      o.canvas.height = ph;
+    }
+    camera.setView(w, hh, dpr);
+    camera.insets = { top: o.topInset(), right: 0, bottom: 0, left: 0 };
+  };
+
+  // ------------------------------------------------------------------ 我的玩家
+
+  /** 把角色放到街上、服务器验证过的位置（没有则该等 `pos`）。 */
+  const placeMe = () => {
+    const self = state.me;
+    let p = state.startPos;
+    if (!self || me || !p) return;
+    state.startPos = null;
+    if (!walkable(p.x, p.y)) {
+      const t = nearestWalkableTile(p.x, p.y);
+      if (t) p = { x: t.x + 0.5, y: t.y + 0.5 };
+    }
+    me = new LocalPlayer(p.x, p.y);
+    sender = new MoveSender((m) => stream?.send([m]));
+    following = true;
+    const z = camera.zoom;
+    const c = camera.centerFor(me.x * TILE, me.y * TILE - 12, z);
+    camera.stop();
+    camera.x = c.x;
+    camera.y = c.y;
+    loading.hidden = true;
+  };
+
+  /** 相机直接对准我（不做动画），使用当前缩放。 */
+  const snapCamera = () => {
+    if (!me) return;
+    following = true;
+    const c = camera.centerFor(me.x * TILE, me.y * TILE - 12, camera.zoom);
+    camera.stop();
+    camera.x = c.x;
+    camera.y = c.y;
+  };
+
+  /** 重新打开场景后的第一个快照：`pos` 与最后一次相同则一切都是原样。 */
+  const resumeFromSnapshot = () => {
+    resuming = false;
+    const pos = state.startPos;
+    if (!pos) {
+      // `pos` 稍后到达（本地服务器当时还没有）：由它决定
+      resumeAwaitingPos = true;
+      return;
+    }
+    const how = resumePlacement(resume, pos);
+    resume = null;
+    if (how === 'keep') {
+      // 角色和相机都不变
+      state.startPos = null;
+      sender?.reset();
+      return;
+    }
+    // 别的位置（或没有保存）：placeMe 直接把角色放到那里，相机随后且缩放相同
+    me = null;
+    sender = null;
+  };
+
+  /** 从我的位置到 (x, y) tile 的 A* 路径。 */
+  const walkTo = (x: number, y: number, run: boolean): boolean => {
+    if (!me) return false;
+    let goal = { x, y };
+    if (!walkable(x, y)) {
+      const t = nearestWalkableTile(x, y, 6);
+      if (!t) return false;
+      goal = { x: t.x + 0.5, y: t.y + 0.5 };
+    }
+    const win = buildWalkGrid(walkRectFor(me, goal));
+    finder.setGrid(win.grid);
+    const sx = Math.floor(me.x) - win.ox;
+    const sy = Math.floor(me.y) - win.oy;
+    const gx = Math.floor(goal.x) - win.ox;
+    const gy = Math.floor(goal.y) - win.oy;
+    const cells: number[] = [];
+    if (!finder.find(sx, sy, gx, gy, cells)) return false;
+    me.follow(pathPoints(cells, win.ox, win.oy, goal), run);
+    following = true;
+    return true;
+  };
+
+  const focusBuilding = (id: string) => {
+    const b = state.buildings.get(id);
+    if (!b) return;
+    following = false;
+    const d = lotDoor(b.lot);
+    const z = Math.max(camera.zoom, 1.5);
+    const c = camera.centerFor(d.front.x * TILE, d.front.y * TILE - 60, z);
+    camera.animateTo(c.x, c.y, z, Date.now(), 420);
+  };
+
+  const onEffect = (eff: CityEffect) => {
+    switch (eff.type) {
+      case 'building':
+        startVisit(eff.inside);
+        break;
+      case 'building.patch':
+        visit?.patch(eff.msg);
+        break;
+      case 'pos':
+        // 在楼宇内部时，`pos` 是门前的人行道：回到街上
+        if (visit) endVisit();
+        if (me && resumeAwaitingPos) {
+          // 回到城市后的第一个 `pos`：同一位置什么都不变；另一处则角色和相机直接过去
+          resumeAwaitingPos = false;
+          const how = resumePlacement(resume, eff);
+          resume = null;
+          if (how !== 'keep') {
+            me.correct(eff.x, eff.y);
+            snapCamera();
+          }
+          sender?.reset();
+        } else if (me) {
+          me.correct(eff.x, eff.y);
+          sender?.reset();
+        } else {
+          // 出生点（服务器在第一个 `view` 中决定位置）
+          state.startPos = { x: eff.x, y: eff.y };
+          placeMe();
+          enterOwnIfPending();
+        }
+        break;
+      case 'afk':
+        // 缺失：停在原地（独自走到长椅会发送 `move` 并推迟离开街道）。静止
+        // 在长椅上时，场景像其他人一样绘制成坐着。
+        break;
+      case 'profile':
+        if (cards.kind === 'player' && cards.id === eff.player.id) {
+          const rp = state.players.get(eff.player.id);
+          const info = rp ? rp.info : eff.player;
+          cards.showPlayer(info, info.buildingId ? state.buildings.get(info.buildingId) : undefined, null);
+        }
+        break;
+      case 'notice': {
+        const place: NoticePlace = visit ? 'inside' : entering && Date.now() - entering.at < DOOR_NOTICE_MS ? 'door' : 'street';
+        if (place === 'door') entering = null;
+        const text = noticeText(eff.text, place);
+        if (text) showToast(text);
+        break;
+      }
+    }
+  };
+
+  // ------------------------------------------------------------------ 访问（阶段 4）
+
+  const enter = (id: string) => {
+    if (visit || !stream || !me) {
+      if (!me && id === state.myBuildingId) pendingOwn = true;
+      return;
+    }
+    entering = { id, at: Date.now() };
+    stream.send([{ t: 'enter', buildingId: id }]);
+  };
+
+  /** 城市还在打开时请求的“看看别人看到的样子”：我在街上（拿到 `pos`）后立即进入。 */
+  const enterOwnIfPending = () => {
+    if (!pendingOwn || !me || !state.connected || !state.myBuildingId) return;
+    pendingOwn = false;
+    enter(state.myBuildingId);
+  };
+
+  /** `building` 到了：访问场景打开（或者已在同一楼宇内，则整个内部替换）。 */
+  const startVisit = (inside: WorldSceneInside) => {
+    entering = null;
+    if (visit && visit.id === inside.id) {
+      visit.replace(inside);
+      return;
+    }
+    if (visit) endVisit();
+    const self = state.me;
+    if (!self || !visible) return;
+    cards.hide();
+    input.clearKeys();
+    cancelAnimationFrame(raf);
+    o.canvas.hidden = true;
+    layer.classList.add('is-visiting');
+    const s = stream;
+    visit = createVisitScene({
+      uiRoot: o.uiRoot,
+      after: o.canvas,
+      inside,
+      me: self,
+      mine: inside.id === state.myBuildingId,
+      options: () => o.options(),
+      version: o.version?.() ?? '',
+      topInset: () => o.topInset(),
+      send: (cmds) => s?.send(cmds),
+      toast: (text) => showToast(text),
+      summaryStamps: () => awaySummary?.stamps ?? [],
+      // 没有对 `leave` 的回应：城市重新开始（本地服务器发送 `view`，世界将其理解为返回）
+      stuck: () => {
+        endVisit();
+        stream?.send([{ t: 'view' }]);
+      },
+    });
+  };
+
+  /** 回到街上：访问场景退出，城市恢复绘制，相机对准我。 */
+  const endVisit = () => {
+    if (!visit) return;
+    const v = visit;
+    visit = null;
+    v.destroy();
+    layer.classList.remove('is-visiting');
+    if (!visible) return;
+    o.canvas.hidden = false;
+    lastTs = 0;
+    cancelAnimationFrame(raf);
+    raf = requestAnimationFrame(loop);
+    following = true;
+  };
+
+  // ------------------------------------------------------------------ 流
+
+  const offline = () => tr('当前无法连接 OfficeCrew World，OfficeCrew 会自动重试。');
+
+  const onStream = (ev: WorldStreamEvent) => {
+    switch (ev.type) {
+      case 'snapshot': {
+        state.applySnapshot(ev.snapshot, performance.now());
+        social?.snapshot(ev.snapshot);
+        awaySummary = ev.snapshot.summary;
+        if (resuming) resumeFromSnapshot();
+        placeMe();
+        if (me) myChunk = '';
+        // 访问中途开始的新流仍在内部继续；没有内部数据则我在街上
+        if (state.inside) startVisit(state.inside);
+        else if (visit) endVisit();
+        enterOwnIfPending();
+        // 没有与世界服务器的连接，什么都下不来：显示这句话而不是“正在进入城市……”
+        loading.textContent = state.connected ? tr('正在进入城市…') : offline();
+        loading.hidden = state.connected && !!me;
+        return;
+      }
+      case 'message': {
+        // 在楼宇内部，访问场景优先回应那里的点赞和签到提示
+        if (visit?.message(ev.msg)) return;
+        // social 先于状态看到消息（旧值），并回应其命令产生的提示
+        if (social?.message(ev.msg, performance.now())) return;
+        if (ev.msg.t === 'away.summary') awaySummary = parseAwaySummary(ev.msg) ?? awaySummary;
+        const eff = state.apply(ev.msg, performance.now());
+        if (eff) onEffect(eff);
+        return;
+      }
+      case 'status':
+        // 与本地服务器的 SSE 断开了：浏览器会重连，新快照会替换一切
+        if (ev.status === 'retrying') {
+          loading.textContent = offline();
+          loading.hidden = false;
+        }
+        return;
+      case 'error':
+        // 命令被本地服务器拒绝；没有与世界连接时，提示会留到回来的快照
+        if (ev.code === 'not_connected') {
+          loading.textContent = offline();
+          loading.hidden = false;
+        } else if (ev.code !== 'no_stream') showToast(worldErrorText(ev.code, 'scene'));
+        return;
+    }
+  };
+
+  const openStream = () => {
+    // 在同一页面、角色在街上时重新打开：旧城市画面保留到快照到达（不闪烁）
+    resuming = !!(resume?.me && me);
+    resumeAwaitingPos = false;
+    if (!resuming) {
+      resume = null;
+      state = new CityState();
+      renderer = new CityRenderer(o.canvas, art, camera, state);
+      renderer.fx = social;
+      me = null;
+      sender = null;
+      loading.textContent = tr('正在进入城市…');
+      loading.hidden = false;
+    }
+    social?.reset();
+    myChunk = '';
+    cards.hide();
+    const s = o.openStream();
+    stream = s;
+    s.on((ev) => {
+      if (stream !== s) return;
+      try {
+        onStream(ev);
+      } catch (err) {
+        console.error('[cidade] evento do stream ignorado', err);
+      }
+    });
+  };
+
+  const closeStream = () => {
+    stream?.close();
+    stream = null;
+  };
+
+  // ------------------------------------------------------------------ 命中检测
+
+  type Hit = { type: 'building'; id: string } | { type: 'player'; id: string } | null;
+
+  const pick = (sx: number, sy: number): Hit => {
+    const w = camera.screenToWorld(sx, sy);
+    const slack = Math.max(1, 3 / camera.zoom);
+    for (let i = renderer.charsDrawn.length - 1; i >= 0; i--) {
+      const c = renderer.charsDrawn[i]!;
+      if (!c.visible || c.me) continue;
+      if (w.x >= c.bx - slack && w.x <= c.bx + c.bw + slack && w.y >= c.by - slack && w.y <= c.by + c.bh + slack) return { type: 'player', id: c.id };
+    }
+    let best: Hit = null;
+    let bestDepth = -Infinity;
+    for (const v of renderer.buildingsDrawn) {
+      if (w.x < v.x || w.x > v.x + 192 || w.y < v.y || w.y > v.y + v.m.height) continue;
+      if (v.depth > bestDepth) {
+        bestDepth = v.depth;
+        best = { type: 'building', id: v.b.id };
+      }
+    }
+    return best;
+  };
+
+  let hovered: Hit = null;
+
+  const onClick = (sx: number, sy: number, mods: { shift: boolean }) => {
+    const hit = pick(sx, sy);
+    const at = screenPoint(sx, sy);
+    if (hit?.type === 'player') {
+      const rp = state.players.get(hit.id);
+      if (!rp) return;
+      cards.showPlayer(rp.info, rp.info.buildingId ? state.buildings.get(rp.info.buildingId) : undefined, at);
+      stream?.send([{ t: 'profile', playerId: hit.id }]);
+      return;
+    }
+    if (hit?.type === 'building') {
+      const b = state.buildings.get(hit.id);
+      if (!b) return;
+      cards.showBuilding(b, state.myBuildingId, at, true);
+      const d = lotDoor(b.lot).front;
+      walkTo(d.x, d.y + (lotDoor(b.lot).side === 's' ? 0.3 : -0.3), mods.shift);
+      return;
+    }
+    cards.hide();
+    const w = camera.screenToWorld(sx, sy);
+    walkTo(w.x / TILE, w.y / TILE, mods.shift);
+  };
+
+  const screenPoint = (sx: number, sy: number) => {
+    const r = o.canvas.getBoundingClientRect();
+    return { x: r.left + sx, y: r.top + sy };
+  };
+
+  const updateHover = () => {
+    if (!mouse) {
+      if (hovered && cards.kind === 'building' && !cards.pinned) cards.hide();
+      hovered = null;
+      o.canvas.style.cursor = '';
+      return;
+    }
+    const hit = pick(mouse.x, mouse.y);
+    hovered = hit;
+    o.canvas.style.cursor = hit ? 'pointer' : 'crosshair';
+    if (hit?.type === 'building') {
+      const b = state.buildings.get(hit.id);
+      if (b && (!cards.pinned || cards.id === b.id)) cards.showBuilding(b, state.myBuildingId, screenPoint(mouse.x, mouse.y), false);
+    } else if (cards.kind === 'building' && !cards.pinned) cards.hide();
+  };
+
+  const input = new CityInput(o.canvas, camera, {
+    // 在楼宇内部，键盘属于访问场景
+    active: () => visible && !visit,
+    hover: (sx, sy, inside) => {
+      mouse = inside ? { x: sx, y: sy } : null;
+    },
+    click: onClick,
+    interact: () => {
+      following = false;
+      camera.stop();
+    },
+    zoomStep: (steps, sx = camera.viewW / 2, sy = camera.viewH / 2) => camera.zoomAt(camera.stepZoom(steps), sx, sy, Date.now(), true),
+    use: () => {
+      if (!me) return;
+      const d = nearestDoor(me.x, me.y, (lot) => !!state.buildingAt(lot), ENTER_RADIUS);
+      const b = d ? state.buildingAt(d.lot) : undefined;
+      if (!b) {
+        showToast(tr('靠近建筑门口并按 E。'));
+        return;
+      }
+      enter(b.id);
+    },
+    recenter: () => recenter(),
+    moved: () => {
+      following = true;
+    },
+  });
+
+  const recenter = () => {
+    if (visit) return visit.world.overview();
+    following = true;
+    if (!me) return;
+    const c = camera.centerFor(me.x * TILE, me.y * TILE - 12, camera.zoom);
+    camera.animateTo(c.x, c.y, camera.zoom, Date.now(), 360);
+  };
+
+  // ------------------------------------------------------------------ 主循环
+
+  const loop = (ts: number) => {
+    raf = requestAnimationFrame(loop);
+    const gap = lastTs ? ts - lastTs : 16.7;
+    const dt = lastTs ? Math.min(0.1, Math.max(0, gap / 1000)) : 1 / 60;
+    lastTs = ts;
+    rafGaps.push(gap);
+    if (rafGaps.length > 240) rafGaps.shift();
+    const now = performance.now();
+    try {
+      const dpr = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
+      if (o.canvas.clientWidth !== camera.viewW || o.canvas.clientHeight !== camera.viewH || dpr !== camera.dpr) resize();
+      const self = state.me;
+      if (me && self && !resuming) {
+        me.update(dt, input.intent());
+        sender?.tick(now, me);
+        // 服务器不会通知何时取消订阅：切换 chunk 时，3×3 之外的楼宇会移除
+        const c = chunkOf(blockAt(me.x, me.y));
+        const key = `${c.x},${c.y}`;
+        if (key !== myChunk) {
+          myChunk = key;
+          state.keepAround(me.x, me.y);
+        }
+      }
+      social?.frame(now, dt);
+      const target = following && me ? camera.centerFor(me.x * TILE, me.y * TILE - 12, camera.zoom) : null;
+      camera.update(Date.now(), target, dt);
+      const door = me ? nearestDoor(me.x, me.y, (lot) => !!state.buildingAt(lot), ENTER_RADIUS) : null;
+      renderer.frame(now, dt, o.options(), me && self ? { player: me, self } : null, {
+        building: hovered?.type === 'building' ? hovered.id : cards.kind === 'building' ? cards.id : null,
+        player: hovered?.type === 'player' ? hovered.id : cards.kind === 'player' ? cards.id : null,
+        door: door ? door.front : null,
+        me: me ? { x: me.x, y: me.y } : null,
+      });
+      frameMs.push(renderer.lastFrameMs);
+      if (frameMs.length > 240) frameMs.shift();
+      updateHover();
+      // 楼宇卡片跟随变化（点赞、状态）；楼宇消失则卡片也消失
+      if (cards.kind === 'building' && cards.id && !state.buildings.has(cards.id)) cards.hide();
+      if (cards.kind === 'player' && cards.id && !state.players.has(cards.id)) cards.hide();
+      if (me) {
+        const tl = camera.screenToWorld(0, 0);
+        const br = camera.screenToWorld(camera.viewW, camera.viewH);
+        minimap.draw(state.minimap, state.minimapVersion, me, { x: tl.x / TILE, y: tl.y / TILE, w: (br.x - tl.x) / TILE, h: (br.y - tl.y) / TILE });
+      }
+    } catch (err) {
+      console.error('[cidade] erro no frame', err);
+    }
+  };
+
+  const onVisibility = () => {
+    lastTs = 0;
+    input.clearKeys();
+    // 回到标签页：下一个 tick 会重发位置，即使隐藏期间有东西卡住
+    if (!document.hidden) sender?.reset();
+  };
+
+  // ------------------------------------------------------------------ API
+
+  const scene: CityScene = {
+    get visible() {
+      return visible;
+    },
+    show() {
+      if (visible) return;
+      visible = true;
+      o.canvas.hidden = false;
+      layer.hidden = false;
+      resize();
+      if (resume) {
+        // 场景关闭时的相机和缩放（resume.ts）
+        camera.stop();
+        camera.zoom = resume.zoom;
+        camera.x = resume.camX;
+        camera.y = resume.camY;
+        following = resume.following;
+      } else if (!camera.animating) camera.zoom = camera.viewW < 600 ? 1.5 : 2;
+      openStream();
+      lastTs = 0;
+      raf = requestAnimationFrame(loop);
+      window.addEventListener('resize', resize);
+      document.addEventListener('visibilitychange', onVisibility);
+      keepAlive = setInterval(() => {
+        // 在楼宇内部不发任何移动（服务器在里面会忽略，且时间不计入 afk）
+        if (document.hidden && me && sender && !visit) sender.keepAlive(me);
+      }, KEEPALIVE_MS);
+    },
+    hide() {
+      if (!visible) return;
+      // 城市关闭：访问场景一同退出（流关闭，本地服务器发送 `view.off`）
+      if (visit) endVisit();
+      pendingOwn = false;
+      // 为了原样恢复：相机、缩放以及我当时的位置
+      resume = { camX: camera.x, camY: camera.y, zoom: camera.zoom, following, me: me ? { x: me.x, y: me.y } : null };
+      visible = false;
+      cancelAnimationFrame(raf);
+      o.canvas.hidden = true;
+      layer.hidden = true;
+      cards.hide();
+      social?.hide();
+      input.clearKeys();
+      closeStream();
+      window.removeEventListener('resize', resize);
+      document.removeEventListener('visibilitychange', onVisibility);
+      if (keepAlive) clearInterval(keepAlive);
+      keepAlive = null;
+    },
+    zoomBy(factor) {
+      if (!Number.isFinite(factor) || factor <= 0 || factor === 1) return;
+      if (visit) return visit.world.zoomBy(factor);
+      camera.zoomAt(camera.stepZoom(factor > 1 ? 1 : -1), camera.viewW / 2, camera.viewH / 2, Date.now(), true);
+    },
+    recenter,
+    lookAt(x, y, zoom = camera.zoom) {
+      following = false;
+      camera.stop();
+      camera.zoom = Math.max(CITY_MIN_ZOOM, Math.min(6, zoom));
+      const c = camera.centerFor(x * TILE, y * TILE, camera.zoom);
+      camera.x = c.x;
+      camera.y = c.y;
+    },
+    escape() {
+      // 在楼宇内部，Esc 属于访问场景（关闭卡片或离开）
+      if (visit) return visit.escape();
+      if (social?.escape()) return true;
+      if (cards.open) {
+        cards.hide();
+        return true;
+      }
+      return false;
+    },
+    destroy() {
+      scene.hide();
+      input.destroy();
+      social?.destroy();
+      layer.remove();
+    },
+    perf() {
+      const sorted = [...frameMs].sort((a, b) => a - b);
+      const avg = frameMs.reduce((s, v) => s + v, 0) / Math.max(1, frameMs.length);
+      const p95 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))] ?? 0;
+      const gapAvg = rafGaps.reduce((s, v) => s + v, 0) / Math.max(1, rafGaps.length);
+      return { frames: frameMs.length, drawAvgMs: avg, drawP95Ms: p95, drawMaxMs: sorted[sorted.length - 1] ?? 0, fps: gapAvg ? 1000 / gapAvg : 0, buildings: renderer.buildingsDrawn.length, zoom: camera.zoom };
+    },
+    camera,
+    get state() {
+      return state;
+    },
+    perfReset() {
+      frameMs.length = 0;
+      rafGaps.length = 0;
+    },
+    me: () => (me ? { x: me.x, y: me.y, moving: me.moving, seated: !me.moving && renderer.onBench(me.x, me.y) } : null),
+    toScreen: (x, y) => camera.worldToScreen(x * TILE, y * TILE),
+    enter: (id) => enter(id),
+    visitOwn() {
+      const id = state.myBuildingId;
+      if (me && stream && id && state.connected) enter(id);
+      else pendingOwn = true;
+    },
+    visit: () => visit,
+    walkTo: (x, y) => walkTo(x, y, false),
+    doorOf(id) {
+      const b = state.buildings.get(id);
+      return b ? { ...lotDoor(b.lot).front } : null;
+    },
+  };
+  return scene;
+}
