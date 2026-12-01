@@ -231,7 +231,7 @@ export class SettingsPopover implements UiComponent {
         'div',
         { class: 'ui-set-group' },
         h('h3', { text: tr('提醒') }),
-        sw('browserNotifications', tr('浏览器通知'), tr('有人需要你且标签页在后台时发出提醒。'), () => void this.toggleNotifications()),
+        sw('browserNotifications', tr('浏览器通知'), tr('有人需要你且窗口不在前台时发出系统通知。'), () => void this.toggleNotifications()),
         sw('showSessionHistory', tr('显示会话历史'), tr('开启后顶栏出现日历按钮，可按日期浏览会话（默认最近 7 天）。关闭后不显示。'), flip('showSessionHistory')),
         desktopHistoryHint(),
       ),
@@ -326,7 +326,7 @@ export class SettingsPopover implements UiComponent {
         ? tr('此浏览器不支持通知。')
         : state === 'denied'
           ? tr('已被浏览器阻止：请在网站权限中允许通知。')
-          : tr('有人需要你且标签页在后台时发出提醒。');
+          : tr('有人需要你且窗口不在前台时发出系统通知。');
     setText(notif.hint, hint);
     notif.btn.disabled = state === 'unsupported';
   }

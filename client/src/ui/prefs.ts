@@ -47,6 +47,8 @@ export interface UiPrefs {
   hiddenAgents: string[];
   /** OfficeCrew World：第一个访客进入你的大楼时提示（每次连接一次）。默认开启。 */
   worldVisitNotify: boolean;
+  /** 用看板代替办公室画面。只影响本机界面。 */
+  board: boolean;
 }
 
 export const DEFAULT_PREFS: UiPrefs = {
@@ -65,6 +67,7 @@ export const DEFAULT_PREFS: UiPrefs = {
   hiddenRooms: [],
   hiddenAgents: [],
   worldVisitNotify: true,
+  board: false,
 };
 
 type StorageLike = Pick<Storage, 'getItem' | 'setItem'>;
@@ -94,6 +97,7 @@ export function sanitizePrefs(raw: unknown): UiPrefs {
     hiddenRooms: Array.isArray(o.hiddenRooms) ? o.hiddenRooms.filter((x): x is string => typeof x === 'string').slice(0, 80) : [],
     hiddenAgents: Array.isArray(o.hiddenAgents) ? o.hiddenAgents.filter((x): x is string => typeof x === 'string').slice(0, 200) : [],
     worldVisitNotify: bool(o.worldVisitNotify, d.worldVisitNotify),
+    board: bool(o.board, d.board),
   };
 }
 

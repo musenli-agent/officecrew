@@ -217,6 +217,12 @@ export class TopBar implements UiComponent {
     this.panelGroup.prepend(btn);
   }
 
+  /** 镜头按钮组最前：办公室 / 看板。 */
+  addViewButton(btn: HTMLElement): void {
+    const group = this.el.querySelector('.ui-topbar__right .ui-btn-group');
+    group?.prepend(btn);
+  }
+
   render(): void {
     const { store } = this.ctx;
     const snap = store.snapshot;

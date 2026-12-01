@@ -331,6 +331,51 @@ export function statusTable<T extends { ms: StatusMs }>(items: readonly T[], nam
   };
 }
 
+// ---------------------------------------------------------------- 站会稿
+
+function csvCell(value: string): string {
+  return /[",\n]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value;
+}
+
+function mdCell(value: string): string {
+  return value.replace(/\|/g, '\\|').replace(/\n/g, ' ');
+}
+
+/** 「我的一天」导出的站会稿（Markdown）。数字来自当天统计，不另算。 */
+export function standupMarkdown(stats: DayStats, day: string, clock: (t: number) => string): string {
+  const hl = highlights(stats, clock);
+  const rooms = roomRows(stats.rooms, ALL_VISIBLE);
+  const waits = waitRows(stats.waits, clock);
+  const lines = [
+    tr('# 站会稿 {0}', [day]),
+    '',
+    tr('- 等待你处理：{0}', [hl.waiting]),
+    tr('- 工作中：{0}', [hl.working]),
+    hl.longest ? tr('- 最长一次等待：{0}', [hl.longest]) : tr('- 最长一次等待：无'),
+    tr('- 已完成任务：{0}', [formatInt(stats.totals.counts.tasksDone)]),
+    tr('- 等待次数：{0}', [formatInt(stats.totals.waits)]),
+    '',
+    tr('## 按项目'),
+    '',
+    `| ${tr('项目')} | ${tr('等待你处理')} | ${tr('工作中')} | ${tr('总计')} |`,
+    '| --- | --- | --- | --- |',
+    ...rooms.map((r) => `| ${mdCell(r.name)} | ${formatAgentTime(r.ms.waiting)} | ${formatAgentTime(r.ms.working)} | ${formatAgentTime(r.total)} |`),
+  ];
+  if (waits.length) {
+    lines.push('', tr('## 最长的等待'), '');
+    for (const w of waits) lines.push(`- ${mdCell(w.agentName)} · ${mdCell(w.roomName)} · ${w.duration}${w.ongoing ? tr('（仍在等待）') : ''}`);
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+/** 按项目的 CSV，给表格软件打开。时长用和站会稿相同的可读格式。 */
+export function standupCsv(stats: DayStats): string {
+  const rooms = roomRows(stats.rooms, ALL_VISIBLE);
+  const head = [tr('项目'), tr('等待你处理'), tr('工作中'), tr('总计')];
+  const rows = rooms.map((r) => [r.name, formatAgentTime(r.ms.waiting), formatAgentTime(r.ms.working), formatAgentTime(r.total)]);
+  return `\uFEFF${[head, ...rows].map((row) => row.map(csvCell).join(',')).join('\n')}\n`;
+}
+
 // ---------------------------------------------------------------- 日期、URL 与刷新
 
 const weekdayFmt = new Intl.DateTimeFormat(intlLocale(), { weekday: 'short', day: '2-digit', month: '2-digit', timeZone: 'UTC' });

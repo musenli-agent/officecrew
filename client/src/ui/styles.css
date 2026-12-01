@@ -11567,6 +11567,113 @@ html.is-replay #world {
   }
 }
 
+/* 看板盖住办公室画面，侧栏和顶栏仍在。城市场景优先。 */
+.ui-board {
+  position: fixed;
+  z-index: 12;
+  top: var(--free-top);
+  right: var(--free-right);
+  bottom: var(--free-bottom);
+  left: var(--free-left);
+  overflow: auto;
+  padding: 12px;
+  border: 1px solid var(--ui-line-strong);
+  border-radius: var(--radius);
+  background: rgb(20, 24, 33);
+  color: var(--ui-text);
+}
+.ui-root.is-city .ui-board {
+  display: none;
+}
+.ui-board__grid {
+  display: grid;
+  grid-template-columns: 1.4fr 1fr;
+  gap: 12px;
+}
+.ui-board__card {
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--ui-line);
+  border-radius: var(--radius);
+  background: rgb(28, 33, 44);
+}
+.ui-board__title {
+  margin: 0 0 10px;
+  font: 600 13px/1.2 var(--font-ui);
+  color: var(--ui-accent);
+}
+.ui-board__metrics,
+.ui-board__tasks {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.ui-board__metric {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border: 1px solid var(--ui-line);
+  border-radius: var(--radius-sm);
+}
+.ui-board__value {
+  font: 600 22px/1.1 var(--font-ui);
+  font-variant-numeric: tabular-nums;
+}
+.ui-board__label,
+.ui-board__sub,
+.ui-board__empty {
+  color: var(--ui-muted);
+  font-size: 12px;
+}
+.ui-board__sub,
+.ui-board__empty {
+  margin: 8px 0 0;
+}
+.ui-board__row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) auto auto;
+  gap: 10px;
+  padding: 6px 0;
+  border-top: 1px solid var(--ui-line);
+  font-size: 12px;
+}
+.ui-board__row span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ui-board__donut {
+  --done: 0;
+  display: grid;
+  place-items: center;
+  width: 92px;
+  height: 92px;
+  margin-top: 12px;
+  border-radius: 50%;
+  background: conic-gradient(var(--st-done) calc(var(--done) * 1%), var(--st-waiting) 0);
+}
+.ui-board__donut.is-empty {
+  background: var(--ui-line);
+}
+.ui-board__donut-label {
+  display: grid;
+  place-items: center;
+  width: 58px;
+  height: 58px;
+  border-radius: 50%;
+  background: rgb(28, 33, 44);
+  font: 600 13px/1 var(--font-ui);
+}
+.ui-board-toggle[aria-pressed='true'] {
+  color: var(--ui-accent);
+}
+@media (max-width: 900px) {
+  .ui-board__grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 /* "👀 N" no chip do mundo: gente visitando o seu prédio agora */
 .ui-world-chip__visitors {
   margin-left: 4px;

@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
+import { setLocale } from '../../../shared/i18n';
 import type { AccountDayStats, DayStats, HourDayStats, RoomDayStats, StatusMs, WaitDayStats } from '../../../shared/daystats';
 import {
   accountCards,
@@ -12,6 +13,8 @@ import {
   isEmptyDay,
   niceAxis,
   roomRows,
+  standupCsv,
+  standupMarkdown,
   segments,
   shouldRefresh,
   statsUrl,
@@ -208,5 +211,31 @@ describe('contas, esperas e destaques', () => {
     const t = statusTable([{ name: 'loja', ms: ms({ waiting: 5 * MIN, working: H }) }], (r) => r.name, new Set(['waiting', 'working']));
     expect(t.head).toEqual(['Esperando você', 'Trabalhando', 'Total']);
     expect(t.rows).toEqual([['loja', '5 min', '1 h', '1 h 5 min']]);
+  });
+});
+
+describe('站会稿', () => {
+  afterEach(() => setLocale('pt-BR'));
+
+  it('按项目写出 Markdown 和 CSV', () => {
+    setLocale('zh-CN');
+    const stats: DayStats = {
+      day: '2026-12-01',
+      tz: 'Asia/Shanghai',
+      start: 0,
+      end: 1,
+      totals: { ...totals({ ms: ms({ waiting: 12 * MIN, working: H }), waits: 1, counts: counts({ tasksDone: 4 }) }), waitWallMs: 12 * MIN },
+      rooms: [{ id: 'p', name: '客服', ...totals({ ms: ms({ waiting: 12 * MIN, working: H }) }) }],
+      accounts: [],
+      hours: [],
+      waits: [],
+    };
+    const md = standupMarkdown(stats, '2026-12-01', clock);
+    expect(md).toContain('# 站会稿 2026-12-01');
+    expect(md).toContain('| 客服 | 12 min | 1 h |');
+    expect(md).toContain('- 已完成任务：4');
+    const csv = standupCsv(stats);
+    expect(csv.startsWith('\uFEFF')).toBe(true);
+    expect(csv).toContain('客服,12 min,1 h,1 h 12 min');
   });
 });

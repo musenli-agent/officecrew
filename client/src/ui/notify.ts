@@ -15,6 +15,17 @@ export function notificationState(): NotificationState {
   return Notification.permission;
 }
 
+/** 系统通知只在窗口不在前台时发：标签页被挡住，或窗口没有焦点。人正在看办公室时只留页面内提示。 */
+export function shouldShowSystemNotification(opts: {
+  level: string;
+  enabled: boolean;
+  permission: NotificationState;
+  hidden: boolean;
+  focused: boolean;
+}): boolean {
+  return opts.level === 'alert' && opts.enabled && opts.permission === 'granted' && (opts.hidden || !opts.focused);
+}
+
 export class Notifier implements UiComponent {
   private lastTitle = '';
 
@@ -51,7 +62,15 @@ export class Notifier implements UiComponent {
     // 铃声即使标签页隐藏也会响（正是它把你叫回来）；轻响只在标签页可见时播放
     if (n.level === 'alert') this.sounds.play('chime');
     else if (n.level === 'success') this.sounds.play('pop');
-    if (n.level === 'alert' && prefs.browserNotifications && document.hidden && notificationState() === 'granted') {
+    if (
+      shouldShowSystemNotification({
+        level: n.level,
+        enabled: prefs.browserNotifications,
+        permission: notificationState(),
+        hidden: document.hidden,
+        focused: document.hasFocus(),
+      })
+    ) {
       try {
         const notification = new Notification(tr('OfficeCrew — 需要你处理'), {
           body: n.text,

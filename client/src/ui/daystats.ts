@@ -33,6 +33,8 @@ import {
   isEmptyDay,
   roomRows,
   shouldRefresh,
+  standupCsv,
+  standupMarkdown,
   STATUS_TEXT,
   statsUrl,
   statusTable,
@@ -143,6 +145,8 @@ export class DayPanel implements UiComponent {
   private retry: HTMLButtonElement;
   private content: HTMLElement;
   private tip: HTMLElement;
+  private exportMd: HTMLButtonElement;
+  private exportCsv: HTMLButtonElement;
 
   /** `button` = 顶栏的「我的一天」按钮（ui/daystats-launcher.ts），反映窗口是否打开。 */
   constructor(
@@ -156,6 +160,8 @@ export class DayPanel implements UiComponent {
     this.segReal = h('button', { class: 'ui-seg__opt', type: 'button', role: 'radio', text: tr('真实数据'), on: { click: () => this.pickSource('real') } });
     this.seg = h('div', { class: 'ui-seg ui-day__source', role: 'radiogroup', hidden: true, attrs: { 'aria-label': tr('显示数据') } }, this.segDemo, this.segReal);
     this.badge = h('span', { class: 'ui-day__badge', text: tr('演示｜demonstração'), title: tr('演示模式中的虚构数据'), hidden: true });
+    this.exportMd = h('button', { class: 'ui-link-btn', type: 'button', text: tr('导出 Markdown'), disabled: true, on: { click: () => this.exportStandup('md') } }) as HTMLButtonElement;
+    this.exportCsv = h('button', { class: 'ui-link-btn', type: 'button', text: tr('导出 CSV'), disabled: true, on: { click: () => this.exportStandup('csv') } }) as HTMLButtonElement;
     const close = iconButton(ICONS.close, tr('关闭（Esc）'), () => this.close(), 'ui-icon-btn--sm');
 
     this.statusText = h('span', {});
@@ -172,7 +178,7 @@ export class DayPanel implements UiComponent {
         'div',
         { class: 'ui-dialog__head ui-day__head' },
         h('div', { class: 'ui-day__title' }, h('h2', { text: tr('我的一天'), attrs: { id: 'ui-day-title' } }), this.badge),
-        h('div', { class: 'ui-day__controls' }, this.select, this.seg),
+        h('div', { class: 'ui-day__controls' }, this.select, this.seg, this.exportMd, this.exportCsv),
         close,
       ),
       h('div', { class: 'ui-day__body' }, this.status, this.content, h('p', { class: 'ui-day__note', text: NOTE })),
@@ -325,6 +331,25 @@ export class DayPanel implements UiComponent {
     this.select.replaceChildren(...days.map((d) => h('option', { text: dayLabel(d, res.today), attrs: { value: d, selected: d === res.stats.day } })));
     this.select.value = res.stats.day;
     this.select.disabled = days.length < 2;
+    const ready = !isEmptyDay(res.stats);
+    this.exportMd.disabled = !ready;
+    this.exportCsv.disabled = !ready;
+  }
+
+  private exportStandup(kind: 'md' | 'csv'): void {
+    const res = this.data;
+    if (!res || isEmptyDay(res.stats)) return;
+    const day = res.stats.day;
+    const text = kind === 'md' ? standupMarkdown(res.stats, day, (t) => formatClock(t)) : standupCsv(res.stats);
+    const name = kind === 'md' ? `officecrew-${day}.md` : `officecrew-${day}.csv`;
+    const blob = new Blob([text], { type: kind === 'md' ? 'text/markdown;charset=utf-8' : 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    a.click();
+    URL.revokeObjectURL(url);
+    this.ctx.announce(tr('已导出站会稿。'));
   }
 
   private sections(res: DayStatsResponse): HTMLElement[] {
